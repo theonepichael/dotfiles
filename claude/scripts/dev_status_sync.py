@@ -404,7 +404,7 @@ def collect_artifact_paths(
 
     Only ``related_files[]`` paths under ``{home}/.agent-toolkit/data/grill/`` are
     in scope — the one directory this session's own tooling writes (specs,
-    grill plans, critique notes, the ``vitals/`` subtree). Everything else
+    grill plans, critique notes, the ``decision_registry/`` subtree). Everything else
     under home (project source in its own git repo, dotfiles, ``/tmp``, a
     worktree directory) is excluded here, not handled as a downstream edge
     case. Within the grill prefix, symlink entries, ``..``/symlink escapes

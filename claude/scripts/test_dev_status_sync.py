@@ -1204,8 +1204,8 @@ class ArtifactCollectTests(unittest.TestCase):
         self.grill.mkdir(parents=True)
         self.spec = self.grill / "spec.md"
         self.spec.write_text("spec")
-        self.vitals = self.grill / "vitals"
-        self.vitals.mkdir()
+        self.registry = self.grill / "decision_registry"
+        self.registry.mkdir()
         self.proj = self.home / "proj"
         self.proj.mkdir()
         (self.proj / "db.ts").write_text("x")
@@ -1257,9 +1257,9 @@ class ArtifactCollectTests(unittest.TestCase):
 
     def test_directory_under_grill_allowed(self):
         out = sync.collect_artifact_paths(
-            [self._item(str(self.vitals))], str(self.home)
+            [self._item(str(self.registry))], str(self.home)
         )
-        self.assertEqual(out, [self.vitals])
+        self.assertEqual(out, [self.registry])
 
     def test_malformed_entries_skipped(self):
         item = {"id": "foo", "related_files": ["notadict", {"note": "nopath"}, 5]}

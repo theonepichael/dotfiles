@@ -7,8 +7,8 @@ prefix_rule(pattern=["python3", [
     "/home/yanil/.claude/scripts/grill.py",
     "~/.claude/scripts/second_opinion.py",
     "/home/yanil/.claude/scripts/second_opinion.py",
-    "~/.claude/scripts/vitals_promotion.py",
-    "/home/yanil/.claude/scripts/vitals_promotion.py",
+    "~/.claude/scripts/decision_registry.py",
+    "/home/yanil/.claude/scripts/decision_registry.py",
     "agent-scripts/gen_interfaces.py",
     "install.py",
 ]], decision="allow")
