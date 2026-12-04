@@ -14,7 +14,7 @@ no-personal-data-on-work-hardware rule — intentional, not a gap.
 
 ### Backlog: this machine's repo-prefix table
 
-| prefix | repo | safe for a swarm worker |
+| prefix | repo | safe for a worker |
 |---|---|---|
 | `iron-lb-` | iron-logbook | yes |
 | `ajhp-` | ai-job-hunter-pro | yes |
