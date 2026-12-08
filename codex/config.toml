@@ -1,6 +1,6 @@
 notify = ["python3", "/home/yanil/.agent-toolkit/scripts/notify.py"]
 model = "gpt-6.2-sol"
-model_reasoning_effort = "low"
+model_reasoning_effort = "high"
 [projects."/home/yanil/Workspace/agent-toolkit/agent-toolkit"]
 trust_level = "trusted"
 
