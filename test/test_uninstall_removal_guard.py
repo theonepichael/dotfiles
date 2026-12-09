@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Class guard: shutil.rmtree may only be called from a small, named set of
-functions in install.py/uninstall_state.py.
+functions across the allowlisted modules (ALLOWED_RMTREE_FUNCTIONS's keys).
 
 Every shutil.rmtree call on a tree-manifest-tracked directory goes through
 uninstall_state.installed_tree_verdict first, either via uninstall_state.remove_manifest_tree
@@ -110,7 +110,9 @@ def _unallowed_rmtree_sites(filename: str) -> list[tuple[str, int]]:
     ]
 
 
-@pytest.mark.parametrize("filename", ["install.py", "uninstall_state.py"])
+# Derived from the allowlist itself, so a new allowlisted module can never go
+# unscanned (a hand-kept list drifted this way in agent-toolkit's copy).
+@pytest.mark.parametrize("filename", sorted(ALLOWED_RMTREE_FUNCTIONS))
 def test_rmtree_only_called_from_allowed_functions(filename: str) -> None:
     violations = _unallowed_rmtree_sites(filename)
     assert not violations, (
