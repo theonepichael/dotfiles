@@ -736,24 +736,6 @@ goes to a worker — hand those to a normal session.
 `work-` is also what `/standup`'s `work_backlog_prefixes` config filters
 on; keep the two in sync if that prefix ever changes.
 
-### Backlog: cross-machine sync
-
-The backlog/pending store is per-machine by default. If the user wants it
-reconciled with another machine's store, use
-`python3 ~/.claude/scripts/dev_status_sync.py sync` (add `--dry-run` to
-preview, or `status` to check divergence without merging) — a desktop-
-initiated bidirectional merge over SSH. This is a manual, occasional
-operation, not part of the normal add/update/done loop above. `sync` also
-transfers the grill artifact files referenced by items' `related_files`
-(specs, grill plans, critique notes, under each machine's own grill
-directory, `~/.agent-toolkit/data/grill/`) via `rsync`, so
-those references don't dangle on the other machine; pass `--no-artifacts` to
-skip, and `--rsync-io-timeout` to bound each rsync call.
-
-`sync` refuses when the other machine runs an older copy of the script
-("redeploy dev_status_sync.py there"): update that machine's dotfiles
-checkout and rerun. Don't work around these refusals.
-
 ### Installing agent-toolkit changes on this machine
 
 Where agent-toolkit's docs or skills say to run `./install.sh` or

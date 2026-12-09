@@ -41,12 +41,10 @@ PERSONAL_ONLY_STRINGS = (
     "iron-lb-",
     "ajhp-",
     "watchcommit",
-    "dev_status_sync.py",
 )
 
 # Paths that stopped existing when the toolkit moved to ~/.agent-toolkit/.
-# The overlay may still name them deliberately (dotfiles' own sync script,
-# the legacy data layout), so only the core portion is checked.
+# The overlay may still name them deliberately (the legacy data layout), so only the core portion is checked.
 PRE_MIGRATION_PATHS = ("~/.claude/scripts/", "~/.claude/data/")
 
 PROVENANCE = re.compile(r"\n<!-- agent-toolkit source: ([0-9a-f]{40}|unknown) -->\n")

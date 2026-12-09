@@ -33,80 +33,11 @@ House style for these interfaces is in `STYLE.md`.
 
 | Module | Purpose |
 | --- | --- |
-| [`dev_status_sync.py`](#claudescriptsdevstatussyncpy) | dev_status_sync.py — cross-machine sync for dev_status.py's backlog/pending store. |
 | [`dotfiles_cli_common.py`](#claudescriptsdotfilesclicommonpy) | Shared CLI helpers used across dotfiles scripts. |
 | [`gen_core_instructions.py`](#claudescriptsgencoreinstructionspy) | gen_core_instructions.py — compose agent-toolkit's CORE_INSTRUCTIONS.md + personal-overlay.md into claude/global-instructions.md. |
 | [`gen_interfaces.py`](#claudescriptsgeninterfacespy) | gen_interfaces.py — regenerate INTERFACES.md mechanically from the sources. |
 | [`settings_seed_drift_check.py`](#claudescriptssettingsseeddriftcheckpy) | CLI: detect and repair drift between the (under WSL) Windows-side VS Code ``settings.json``/``keybindings.json`` and their seeds in the dotfiles repo. |
 | [`watchcommit_activity.py`](#claudescriptswatchcommitactivitypy) | Print watchcommit's last known background pull/commit/push, so a session (or wc-status) can tell daemon-driven git state changes from manual ones instead of only seeing a clean/up-to-date working tree. |
-
-### `claude/scripts/dev_status_sync.py`
-
-dev_status_sync.py — cross-machine sync for dev_status.py's backlog/pending store.
-
-- Installed at: `~/.claude/scripts/dev_status_sync.py` (not on work)
-- Entrypoint: executable, `#!/usr/bin/env python3`
-- CLI (`argparse`): Cross-machine sync for dev_status.py's backlog/pending store.
-  - `--quiet/-q`
-  - `--verbose/-v`
-  - `--host` — SSH alias for the remote machine
-  - `--remote-script`
-  - `--local-user`
-  - `--remote-user`
-  - `--user-map` — JSON object overriding the default username->home-dir map
-  - `--lock-timeout` (default: 10.0)
-  - `--ssh-timeout` (default: 20.0)
-  - `--max-retries` (default: 3)
-- Subcommands:
-  - `sync [--dry-run] [--no-artifacts] [--rsync-io-timeout <seconds>]` — merge against the other machine
-    - `--no-artifacts` — skip grill/ artifact transfer (metadata-only sync)
-    - `--rsync-io-timeout` — rsync I/O timeout (defaults to --ssh-timeout)
-  - `status` — report divergence without merging
-  - `export` — internal: dump local store+rev as JSON
-  - `import --if-rev <N>` — internal: write a merged store from stdin
-    - `--if-rev` (required)
-  - `state` — internal: print this machine's state as JSON
-- Environment: `LOGNAME`, `USER`
-- Explicit exit codes: `1`, `2`
-- Depends on: `dotfiles_cli_common.py`
-- Exceptions:
-  - `class SyncFatalError(Exception)` — A non-retryable sync failure.
-  - `class SyncRetryableError(Exception)` — A retryable sync condition (stale rev, lock timeout, SSH hiccup).
-- Public classes:
-  - `class SyncComputation`
-- Public functions:
-  - `toolkit_scripts_dir(candidates: Sequence[Path] | None = None) -> Path | None` — The toolkit checkout directory to import ``dev_status`` and friends from.
-  - `machine_state() -> dict[str, str]` — This machine's resolved grill root (the decisions directory).
-  - `remote_machine_state(payload: object, host: str) -> dict[str, str]` — The remote's ``machine_state``, or fail if it is absent.
-  - `state_guard() -> Iterator[dict[str, str]]` — Yield this machine's state; nothing to guard against post-cutover.
-  - `local_lock(timeout: float) -> Iterator[None]` — Hold this machine's exclusive backlog lock, polling with a deadline.
-  - `load_sync_base(local_schema: dict[str, object]) -> tuple[list[dict[str, object]] | None, list[dict[str, object]] | None]` — Load ``_sync-base.json``, per-store, treating a schema-stale store as absent.
-  - `save_sync_base(local_schema: dict[str, object], items: list[dict[str, object]], pending: list[dict[str, object]]) -> None` — Atomically persist the post-sync state as the new base snapshot.
-  - `rewrite_related_files_paths(item: dict[str, object], from_home: str, to_home: str, root_map: tuple[str, str] | None = None) -> dict[str, object]` — Rewrite a leading ``from_home`` prefix on ``related_files.path`` entries.
-  - `rewrite_paths_list(items: list[dict[str, object]], from_home: str, to_home: str, root_map: tuple[str, str] | None = None) -> list[dict[str, object]]` — Apply :func:`rewrite_related_files_paths` across a whole store.
-  - `grill_root_for(home: str, grill_root: str | None = None) -> str` — The grill directory to use: ``grill_root`` when given, else the ``{home}/.agent-toolkit/data/grill`` default.
-  - `collect_artifact_paths(items: list[dict[str, object]], home: str, grill_root: str | None = None) -> list[Path]` — Return distinct, sorted artifact paths to transfer for ``items``.
-  - `remote_has_rsync(host: str, ssh_timeout: float) -> bool` — Preflight: is ``rsync`` available on the remote over SSH?
-  - `push_artifacts(host: str, items: list[dict[str, object]], local_home: str, remote_home: str, ssh_timeout: float, rsync_io_timeout: float, *, quiet: bool, dry_run: bool, local_root: str | None = None, remote_root: str | None = None) -> tuple[int, int]` — Push local ``grill/`` artifacts to ``host``.
-  - `pull_artifacts(host: str, items: list[dict[str, object]], local_home: str, remote_home: str, ssh_timeout: float, rsync_io_timeout: float, *, quiet: bool, dry_run: bool, local_root: str | None = None, remote_root: str | None = None) -> tuple[int, int]` — Pull ``grill/`` artifacts from ``host`` to local.
-  - `assert_artifact_contract(merged: list[dict[str, object]], local_home: str, grill_root: str | None = None) -> None` — Guard the path-form contract: merged is in *local* form.
-  - `warn_nonlocal_related_paths(items: list[dict[str, object]], local_home: str, grill_root: str | None = None) -> None` — Warn once if a merged ``grill/`` path was excluded by the resolve guard.
-  - `artifact_preview(merged: list[dict[str, object]], local_home: str, remote_home: str, host: str, *, quiet: bool, local_root: str | None = None, remote_root: str | None = None) -> None` — Print the would-transfer artifact set (no network I/O).
-  - `merge_item(item_id: str, base_item: dict[str, object] | None, local_item: dict[str, object] | None, remote_item: dict[str, object] | None, store: str) -> tuple[dict[str, object] | None, dict[str, object] | None]` — Run the per-item 3-way merge (cases 0-6 of the plan).
-  - `merge_store(base_list: list[dict[str, object]] | None, local_list: list[dict[str, object]], remote_list: list[dict[str, object]], store: str) -> tuple[list[dict[str, object]], list[dict[str, object]]]` — Merge one store (items.json or pending_items.json) across all ids.
-  - `archive_rows(rows: list[object]) -> list[dict[str, object]]` — The well-formed rows of an archive list: dicts with a non-empty string ``id``.
-  - `merge_archive(local_archive: list[dict[str, object]], remote_archive: list[dict[str, object]], *, live_ids: set[str]) -> list[dict[str, object]]` — Union two archive lists by ``id``, newer updated date winning on collision.
-  - `merge_runs(local_runs: list[dict[str, object]], remote_runs: list[dict[str, object]]) -> list[dict[str, object]]` — Union two run-evidence lists by ``run_id`` — the runs.jsonl merge rule.
-  - `compute_sync(base_items: list[dict[str, object]] | None, base_pending: list[dict[str, object]] | None, local_items: list[dict[str, object]], local_pending: list[dict[str, object]], remote_items: list[dict[str, object]], remote_pending: list[dict[str, object]], *, local_runs: list[dict[str, object]] | None = None, remote_runs: list[dict[str, object]] | None = None, local_archive: list[dict[str, object]] | None = None, remote_archive: list[dict[str, object]] | None = None) -> SyncComputation` — Run the full merge: per-store 3-way merge, then graph integrity, then write-need.
-  - `local_commit(local_schema: dict[str, object], result: SyncComputation, local_items_raw: list[dict[str, object]], local_pending_raw: list[dict[str, object]], base_items: list[dict[str, object]] | None, base_pending: list[dict[str, object]] | None, host: str | None = None) -> int | None` — Perform the three independently-conditioned writes, in crash-safe order.
-  - `ssh_run(host: str, remote_script: str, remote_args: list[str], ssh_timeout: float, input_bytes: bytes | None = None) -> bytes` — Run ``remote_script`` on ``host`` over SSH, bounded against a hung network.
-  - `ssh_export(host: str, remote_script: str, ssh_timeout: float) -> dict[str, object]`
-  - `ssh_state(host: str, remote_script: str, ssh_timeout: float) -> dict[str, object]` — The remote machine's current state (see ``state``).
-  - `ssh_import(host: str, remote_script: str, ssh_timeout: float, items: list[dict[str, object]], pending: list[dict[str, object]], runs: list[dict[str, object]], schema: dict[str, object], if_rev: int, expected_remote_state: dict[str, object] | None = None, archive: list[dict[str, object]] | None = None) -> None`
-  - `print_diff(result: SyncComputation, local_items: list[dict[str, object]], local_pending: list[dict[str, object]], remote_items: list[dict[str, object]], remote_pending: list[dict[str, object]], local_rev: int, remote_rev: int, header: str, quiet: bool = False) -> None`
-  - `build_parser() -> argparse.ArgumentParser`
-- Subcommand handlers: `cmd_export`, `cmd_import`, `cmd_state`, `cmd_status`, `cmd_sync`
-- Tested by: `claude/scripts/test_dev_status_sync.py`
 
 ### `claude/scripts/dotfiles_cli_common.py`
 
@@ -123,7 +54,7 @@ Shared CLI helpers used across dotfiles scripts.
   - `qprint(msg: str, *, quiet: bool, file: TextIO | None = None) -> None` — Print a message unless quiet mode is enabled.
   - `is_agent_toolkit_checkout(path: Path) -> bool` — True when ``path`` has install.py and links.toml and an agent-scripts/ dir.
   - `agent_toolkit_checkout(*, explicit: Path | None = None, env: Mapping[str, str] | None = None, home: Path | None = None) -> Path` — Return the agent-toolkit checkout, resolved.
-- Tested by: `claude/scripts/test_dev_status_sync.py`, `claude/scripts/test_dotfiles_cli_common.py`, `claude/scripts/test_install_with_agent_toolkit.py`, `test/test_link_ownership_boundary.py`
+- Tested by: `claude/scripts/test_dotfiles_cli_common.py`, `claude/scripts/test_install_with_agent_toolkit.py`, `test/test_link_ownership_boundary.py`
 
 ### `claude/scripts/gen_core_instructions.py`
 

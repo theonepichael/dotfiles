@@ -75,8 +75,8 @@ cd ~/dotfiles
 python3 install.py --profile=work --harness=claude,copilot,pi,codex
 ```
 
-Swap in your actual harness list. `watchcommit` and `dev_status_sync.py`
-are excluded automatically under `--profile=work` (`profile_exclude =
+Swap in your actual harness list. `watchcommit` is
+excluded automatically under `--profile=work` (`profile_exclude =
 ["work"]` in `links.toml`) — nothing to do there.
 
 ### 4. Run agent-toolkit's installer second, with the override (agent-toolkit — second)

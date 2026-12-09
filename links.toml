@@ -127,11 +127,6 @@ harness = "claude"
 # (opencode's own dashboard.md/grill-me.md commands call these same paths),
 # so these stay linked regardless of which harness(es) are selected.
 
-[[link]]
-src = "claude/scripts/dev_status_sync.py"
-dest = "~/.claude/scripts/dev_status_sync.py"
-profile_exclude = ["work"]
-
 # gen_interfaces.py, dotfiles_cli_common.py, and settings_seed_drift_check.py stay in
 # this repo's own claude/scripts/ tree -- install.py imports all three from
 # its own checkout (repo-relative, not symlink-relative -- see install.py's
