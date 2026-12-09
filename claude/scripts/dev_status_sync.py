@@ -84,6 +84,7 @@ def toolkit_scripts_dir(candidates: Sequence[Path] | None = None) -> Path | None
 _TOOLKIT_DIR = toolkit_scripts_dir()
 sys.path.insert(0, str(_TOOLKIT_DIR or Path(__file__).parent))
 import agent_toolkit_paths  # noqa: E402
+import cli_common as toolkit_cli_common  # noqa: E402 — agent-toolkit's public atomic writer
 import dev_status  # noqa: E402
 import dotfiles_cli_common as cli_common  # noqa: E402
 
@@ -275,7 +276,7 @@ def save_sync_base(
         {"schema_version": local_schema, "items": items, "pending_items": pending},
         indent=2,
     )
-    dev_status._atomic_write_json(SYNC_BASE_FILE, payload, ".syncbase_tmp_")
+    toolkit_cli_common.atomic_write_text(SYNC_BASE_FILE, payload)
 
 
 def _append_conflict_log(conflicts: list[dict[str, object]]) -> None:
