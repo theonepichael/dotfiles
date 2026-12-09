@@ -1,21 +1,5 @@
 #!/usr/bin/env bash
-# Block a commit that lets a skill/command doc drift from its script's real
-# CLI contract, or that leaves INTERFACES.md itself stale. See
-# claude/scripts/gen_interfaces.py --check for its two distinct exit codes
-# (1 = stale file, 3 = doc drift).
-#
-# global-instructions.md is deliberately not checked here: its core is read
-# live from agent-toolkit, so a commit-time freshness gate would fail CI
-# (no checkout) and stall watchcommit's auto-commits whenever agent-toolkit
-# moved. install-with-agent-toolkit.sh recomposes it on every install, and
-# test_gen_core_instructions.py checks the committed overlay portion.
-#
-# meta-agent-toolkit-migration-cutover: dropped the gen_skills.py/
-# gen_second_opinion.py checks that used to run here -- both scripts (and
-# every generated doc they checked: claude/commands/{dashboard,grill-me,
-# backlog-item,make-skill}.md, opencode/skills/second-opinion/SKILL.md,
-# etc.) moved to agent-toolkit entirely, which carries this same check in
-# its own pre-commit hook.
+# Refuse a commit on a protected branch (see githooks-global/lib/no-commit-on-main.sh).
 set -uo pipefail
 
 repo_root="$(git rev-parse --show-toplevel)"
@@ -26,18 +10,3 @@ repo_root="$(git rev-parse --show-toplevel)"
 # path below.
 source "$repo_root/githooks-global/lib/no-commit-on-main.sh"
 refuse_if_protected_branch || exit $?
-
-output="$(python3 "$repo_root/claude/scripts/gen_interfaces.py" --check --repo-root "$repo_root" 2>&1)"
-status=$?
-
-if [ "$status" -eq 0 ]; then
-    exit 0
-fi
-
-echo "$output" >&2
-echo "" >&2
-case "$status" in
-    1) echo "pre-commit: INTERFACES.md is stale -- run the command above, then re-stage and commit." >&2 ;;
-    3) echo "pre-commit: a skill/command doc drifted from its script's real CLI contract -- edit the doc(s) named above." >&2 ;;
-esac
-exit "$status"

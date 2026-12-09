@@ -16,6 +16,7 @@ import io
 import json
 import os
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -25,8 +26,6 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
 sys.path.insert(0, str(REPO_ROOT / "claude" / "scripts"))
 
-
-import settings_seed_drift_check  # noqa: E402 — must follow sys.path.insert above
 
 import uninstall_state  # noqa: E402 — must follow sys.path.insert above
 import install  # noqa: E402 — must follow sys.path.insert above
@@ -348,8 +347,8 @@ def test_links_table_parses_and_sources_exist(links):
         assert spec.dest.startswith("~/")
 
 
-# 2026-09-07 (meta-agent-toolkit-wrapper-enforcement): dotfiles_cli_common.py,
-# gen_interfaces.py, and settings_seed_drift_check.py are install.py's own
+# 2026-09-07 (meta-agent-toolkit-wrapper-enforcement): dotfiles_cli_common.py
+# is install.py's own
 # repo-relative dependencies -- it imports them from its own checkout, never
 # via the live ~/.claude/scripts/ symlink -- but agent-toolkit is their
 # permanent live-symlink owner per managed-dir-resolution, so they
@@ -359,8 +358,6 @@ def test_links_table_parses_and_sources_exist(links):
 _REPO_LOCAL_ONLY_SCRIPTS = frozenset(
     {
         "dotfiles_cli_common.py",
-        "gen_interfaces.py",
-        "settings_seed_drift_check.py",
     }
 )
 
@@ -2725,7 +2722,7 @@ def test_execute_file_symlink_phase_removes_guarded_key_when_not_running(
     ledger = uninstall_state.UninstallLedger(uninstall_state.uninstall_ledger_path(home / "state"))
 
     monkeypatch.setattr(
-        settings_seed_drift_check, "_vscode_process_running", lambda: False
+        install, "_vscode_process_running", lambda: False
     )
     install.execute_file_symlink_phase(make_ctx(home), baseline, report, ledger)
 
@@ -2747,7 +2744,7 @@ def test_execute_file_symlink_phase_leaves_guarded_key_unresolved_when_running_o
     ledger = uninstall_state.UninstallLedger(uninstall_state.uninstall_ledger_path(home / "state"))
 
     monkeypatch.setattr(
-        settings_seed_drift_check, "_vscode_process_running", lambda: running_value
+        install, "_vscode_process_running", lambda: running_value
     )
     install.execute_file_symlink_phase(make_ctx(home), baseline, report, ledger)
 
@@ -2787,7 +2784,7 @@ def test_execute_file_symlink_phase_checks_process_running_exactly_once(
         return False
 
     monkeypatch.setattr(
-        settings_seed_drift_check, "_vscode_process_running", _tracking_check
+        install, "_vscode_process_running", _tracking_check
     )
     install.execute_file_symlink_phase(make_ctx(home), baseline, report, ledger)
 
@@ -2806,7 +2803,7 @@ def test_execute_file_symlink_phase_never_checks_process_running_when_no_guarded
         raise AssertionError("process check should not run without guarded keys")
 
     monkeypatch.setattr(
-        settings_seed_drift_check, "_vscode_process_running", _forbidden
+        install, "_vscode_process_running", _forbidden
     )
     install.execute_file_symlink_phase(make_ctx(home), baseline, report, ledger)
     assert not unguarded.exists()
@@ -2842,7 +2839,7 @@ def test_execute_file_symlink_phase_retries_guarded_key_after_close(home, monkey
         return result
 
     monkeypatch.setattr(
-        settings_seed_drift_check, "_vscode_process_running", _running_then_closed
+        install, "_vscode_process_running", _running_then_closed
     )
     install.execute_file_symlink_phase(ctx, baseline, report, ledger)
     assert guarded.exists()
@@ -2870,7 +2867,7 @@ def test_execute_file_symlink_phase_does_not_retry_guarded_key_after_unrelated_f
     )
 
     monkeypatch.setattr(
-        settings_seed_drift_check, "_vscode_process_running", lambda: False
+        install, "_vscode_process_running", lambda: False
     )
     install.execute_file_symlink_phase(make_ctx(home), baseline, report, ledger)
     assert guarded.exists()  # never retried -- not a guard-block outcome
@@ -2898,7 +2895,7 @@ def test_execute_file_symlink_phase_stays_retryable_after_guard_then_unrelated_f
     )
 
     monkeypatch.setattr(
-        settings_seed_drift_check, "_vscode_process_running", lambda: False
+        install, "_vscode_process_running", lambda: False
     )
     install.execute_file_symlink_phase(make_ctx(home), baseline, report, ledger)
     assert not guarded.exists()  # still retryable -- it was guard-blocked at least once
@@ -2925,7 +2922,7 @@ def test_vscode_guard_preflight_annotation_present_when_running_or_unknown(
     }
 
     monkeypatch.setattr(
-        settings_seed_drift_check, "_vscode_process_running", lambda: True
+        install, "_vscode_process_running", lambda: True
     )
     annotations = install._vscode_guard_preflight_annotations(ctx, report)
 
@@ -2952,7 +2949,7 @@ def test_vscode_guard_preflight_annotation_absent_when_not_running(home, monkeyp
     }
 
     monkeypatch.setattr(
-        settings_seed_drift_check, "_vscode_process_running", lambda: False
+        install, "_vscode_process_running", lambda: False
     )
     annotations = install._vscode_guard_preflight_annotations(ctx, report)
 
@@ -5561,3 +5558,40 @@ def test_check_links_dir_true_cross_checkout_uses_relative_path(
     assert code == 0, f"expected the cross-checkout note, not a false finding:\n{out}"
     assert "wrong-target" not in out
     assert f"note: 1 link(s) point into {dir_repo}" in out
+
+
+# ── _vscode_process_running (moved from settings_seed_drift_check.py) ─────────
+
+
+def _tasklist(stdout: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.CompletedProcess(args=[], returncode=0, stdout=stdout, stderr="")
+
+
+def test_vscode_process_running_true_on_match(monkeypatch) -> None:
+    # Non-English sample string confirms the regex matches the image name
+    # directly, not the (per-locale) "no tasks found" phrasing.
+    stdout = (
+        "イメージ名                       PID セッション名\n"
+        "========================= ======== ================\n"
+        "Code.exe                     1234 Console\n"
+    )
+    monkeypatch.setattr(install.subprocess, "run", lambda *a, **k: _tasklist(stdout))
+    assert install._vscode_process_running() is True
+
+
+def test_vscode_process_running_false_on_no_match(monkeypatch) -> None:
+    stdout = "INFO: No tasks are running which match the specified criteria.\n"
+    monkeypatch.setattr(install.subprocess, "run", lambda *a, **k: _tasklist(stdout))
+    assert install._vscode_process_running() is False
+
+
+@pytest.mark.parametrize(
+    "error",
+    [subprocess.TimeoutExpired(cmd="tasklist.exe", timeout=5), FileNotFoundError()],
+)
+def test_vscode_process_running_none_when_undetermined(monkeypatch, error) -> None:
+    def _raise(*a, **k):
+        raise error
+
+    monkeypatch.setattr(install.subprocess, "run", _raise)
+    assert install._vscode_process_running() is None

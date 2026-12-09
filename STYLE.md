@@ -56,7 +56,6 @@ Formatting & linting
 - .github/workflows/python-quality-autofix.yml runs on a weekly schedule and on manual dispatch: it applies safe Ruff fixes, re-verifies the tree, and opens a pull request with the result.
 
 Files & docs
-- Add a short module docstring to each CLI script listing: flags, env vars, files read/written, and primary exit codes. This discipline is what lets INTERFACES.md be generated from source.
-- INTERFACES.md is the interface inventory for the harness scripts, generated from those docstrings and argparse definitions. Fix the source when an interface changes; do not hand-edit the generated inventory. Regenerate with `python3 claude/scripts/gen_interfaces.py`, or check for staleness with `--check` (exit 1 if stale, which is what the test suite asserts).
+- Add a short module docstring to each CLI script listing: flags, env vars, files read/written, and primary exit codes.
 - User-facing documentation is in README.md. For shared cross-harness coding-agent tooling (skills, hooks, MCP, parity matrices), see agent-toolkit.
 - Directory-level agent instructions live in `<dir>/AGENTS.md` with a `CLAUDE.md` symlink beside it (no single filename reaches all five harnesses). Write one only when the directory has a convention an agent would otherwise get wrong; the repo root's AGENTS.md carries the rationale and the index.

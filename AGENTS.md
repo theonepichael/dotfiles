@@ -20,11 +20,6 @@ this repo.
 - **House style** (Python/shell conventions, type hints, CLI
   ergonomics, config/secrets, logging, testing tiers, formatting/linting) —
   `STYLE.md`.
-- **Harness script interface inventory** — `INTERFACES.md`, generated from
-  source. Fix the docstrings/argparse definitions when an interface
-  changes, not the file directly. Regenerate with
-  `python3 claude/scripts/gen_interfaces.py`, or check for staleness with
-  `--check` (exit 1 if stale — this is what the test suite asserts).
 - **User-facing documentation** — `README.md`.
 - **Shared cross-harness coding-agent toolkit** — see `agent-toolkit`
   (contains shared skills, hooks, MCP configs, and multi-harness documentation).

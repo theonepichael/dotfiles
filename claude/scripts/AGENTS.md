@@ -3,11 +3,11 @@
 Post meta-agent-toolkit-migration-cutover, this directory holds two kinds
 of file, not the full shared harness-tooling set it once did: this
 machine's personal-only scripts (`watchcommit_activity.py`,
-`gen_core_instructions.py`, never moving to agent-toolkit), and `install.py`'s own local dependencies
-(`dotfiles_cli_common.py`, `settings_seed_drift_check.py`, `gen_interfaces.py`) —
-kept here because `install.py` imports them from its own repo checkout,
-never via the live `~/.claude/scripts/` symlink (see `install.py`'s own
-`sys.path.insert` comment). The harness-runtime scripts every harness
+`gen_core_instructions.py`, never moving to agent-toolkit), and `install.py`'s
+own local dependency (`dotfiles_cli_common.py`) — kept here because
+`install.py` imports it from its own repo checkout, never via the live
+`~/.claude/scripts/` symlink (see `install.py`'s own `sys.path.insert`
+comment). The harness-runtime scripts every harness
 actually calls through `~/.claude/scripts/` (`dev_status.py`, `grill.py`,
 `second_opinion.py`, and the rest) live in agent-toolkit now. Only what is
 easy to get wrong here; general conventions are in the repo root's
@@ -47,29 +47,6 @@ that has never run `uv sync` — that is the whole reason the rule exists.
 `argparse` for CLIs, `json` for config, `tomllib` for TOML. `pytest` and
 `ruff` are development tooling and stay out of anything that runs at harness
 runtime.
-
-## The docstrings are source, not commentary
-
-`INTERFACES.md` is **generated** from each script's module docstring and its
-argparse definitions. When an interface changes, fix the docstring and the
-argparse definition — never `INTERFACES.md` itself — then regenerate:
-
-```sh
-python3 claude/scripts/gen_interfaces.py           # rewrite
-python3 claude/scripts/gen_interfaces.py --check   # 1 = stale, 3 = doc drift
-```
-
-`githooks/pre-commit` runs `--check` and blocks the commit on either exit
-code, so a stale inventory cannot land. Exit 3 is the more interesting one:
-it means a skill or command doc still describes a CLI contract the script no
-longer has.
-
-That check is a string comparison, not a reading. A flag can keep its name
-while its behaviour changes underneath, and every doc naming it still
-passes. No skill or command doc naming anything in this directory is left
-in this repo — `herdr_queue_runner.py` and the skills that call it live in
-agent-toolkit; after changing a script's behaviour there, the docs to re-read
-live on that side.
 
 ## Every production script needs a `links.toml` entry — and no test may have one
 

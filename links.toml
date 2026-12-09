@@ -127,14 +127,11 @@ harness = "claude"
 # (opencode's own dashboard.md/grill-me.md commands call these same paths),
 # so these stay linked regardless of which harness(es) are selected.
 
-# gen_interfaces.py, dotfiles_cli_common.py, and settings_seed_drift_check.py stay in
-# this repo's own claude/scripts/ tree -- install.py imports all three from
-# its own checkout (repo-relative, not symlink-relative -- see install.py's
-# own sys.path.insert comment), so dotfiles needs its own repo-tree copies
-# regardless of which repo's copy is live-installed. But none of the three
-# get a [[link]] row here anymore (2026-09-07, meta-agent-toolkit-
-# wrapper-enforcement): agent-toolkit is their permanent live-symlink owner
-# per managed-dir-resolution, and install-with-agent-toolkit.sh always runs
+# dotfiles_cli_common.py stays in this repo's own claude/scripts/ tree --
+# install.py imports it from its own checkout (repo-relative, not
+# symlink-relative -- see install.py's own sys.path.insert comment). It gets
+# no [[link]] row (2026-09-07): toolkit scripts' live symlinks are
+# agent-toolkit's to own, and install-with-agent-toolkit.sh always runs
 # dotfiles' installer second -- a stale row here would silently reclaim the
 # destination back from agent-toolkit on every wrapper run, exactly the
 # incident test/test_link_ownership_boundary.py now catches. Only

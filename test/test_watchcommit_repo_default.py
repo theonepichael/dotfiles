@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """watchcommit's default-repo fallback must derive from its own file
-location, not a hardcoded ~/dotfiles path — see settings_seed_drift_check.py
-and dotfiles_sync_check.py for the same convention."""
+location, not a hardcoded ~/dotfiles path."""
 
 import sys
 from pathlib import Path

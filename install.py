@@ -3599,6 +3599,33 @@ def build_package_preflight(
     )
 
 
+def _vscode_process_running() -> bool | None:
+    """Best-effort check whether native Windows VS Code (``Code.exe``) is
+    currently running, via ``tasklist.exe`` from WSL.
+
+    Matches the image name directly with a word-boundary regex, not a
+    substring of the "no tasks found" message — that informational string
+    is localized per-language on Windows, so substring matching on it
+    would be unreliable across locales.
+
+    Returns ``True`` if confirmed running, ``False`` if confirmed not
+    running, or ``None`` if ``tasklist.exe`` isn't found, the call times
+    out, or it errors — undetermined is distinct from confirmed-not-running
+    so callers can decide how to treat "couldn't check" for themselves.
+    """
+    try:
+        result = subprocess.run(
+            ["tasklist.exe", "/FI", "IMAGENAME eq Code.exe"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return bool(re.search(r"\bCode\.exe\b", result.stdout, re.IGNORECASE))
+
+
 def _vscode_guard_preflight_annotations(
     ctx: Context, report: dict[str, uninstall_state.Classification]
 ) -> dict[str, str]:
@@ -3624,8 +3651,6 @@ def _vscode_guard_preflight_annotations(
     ]
     if not guarded_removals:
         return {}
-    from settings_seed_drift_check import _vscode_process_running
-
     if _vscode_process_running() is False:
         return {}
     note = (
@@ -3985,8 +4010,6 @@ def execute_file_symlink_phase(
             recorded = baseline.value_for(key) or {}
             if recorded.get("needs_vscode_guard"):
                 if not vscode_checked:
-                    from settings_seed_drift_check import _vscode_process_running
-
                     vscode_running = _vscode_process_running()
                     vscode_checked = True
                 if vscode_running is not False:
