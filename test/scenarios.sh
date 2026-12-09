@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Scenario suite for install.sh, meant to run inside test/run.sh's container.
-# Exercises the full lifecycle: fresh install, rollback, backup-and-restore
-# of a pre-existing dotfile, work profile + guard, --force override,
+# Exercises the full lifecycle: fresh install, backup of a pre-existing
+# dotfile, work profile + guard, --force override,
 # harness opt-in selection (--harness=), opencode profile-specific
 # permission seeding, the dotfiles/agent-toolkit skill-ownership boundary
 # (copilot/pi/opencode skill, prompt, and extension files are agent-toolkit's
@@ -12,7 +12,7 @@ set -uo pipefail
 
 DOTFILES="$HOME/dotfiles"
 STATE_DIR="$HOME/.local/state/dotfiles"
-MANIFEST="$STATE_DIR/history.jsonl"
+RECORD="$STATE_DIR/links.json"
 MARKER="$STATE_DIR/profile"
 
 cd "$DOTFILES" || exit 1
@@ -32,74 +32,33 @@ check() { # check <description> <command...>
   fi
 }
 
-manifest_has() { # manifest_has <kind> <field=value> [<field=value> ...]
-  python3 - "$MANIFEST" "$@" <<'PY'
+record_has() { # record_has <dest>: the links record names this destination
+  python3 - "$RECORD" "$1" <<'PY'
 import json
 import sys
 
-path, kind, *pairs = sys.argv[1:]
-wanted = dict(p.split("=", 1) for p in pairs)
+path, dest = sys.argv[1], sys.argv[2]
 try:
-    lines = open(path, encoding="utf-8").read().splitlines()
-except FileNotFoundError:
-    sys.exit(1)
-for line in lines:
-    line = line.strip()
-    if not line:
-        continue
-    try:
-        entry = json.loads(line)
-    except json.JSONDecodeError:
-        continue
-    if entry.get("kind") != kind:
-        continue
-    if all(str(entry.get(k)) == v for k, v in wanted.items()):
-        sys.exit(0)
-sys.exit(1)
-PY
-}
-
-manifest_run_count() { # manifest_run_count <N>
-  python3 - "$MANIFEST" "$1" <<'PY'
-import json
-import sys
-
-path, want = sys.argv[1], int(sys.argv[2])
-try:
-    lines = open(path, encoding="utf-8").read().splitlines()
-except FileNotFoundError:
-    sys.exit(0 if want == 0 else 1)
-count = 0
-for line in lines:
-    line = line.strip()
-    if not line:
-        continue
-    try:
-        entry = json.loads(line)
-    except json.JSONDecodeError:
-        continue
-    if entry.get("kind") == "run":
-        count += 1
-sys.exit(0 if count == want else 1)
-PY
-}
-
-baseline_key_guarded() { # baseline_key_guarded <baseline.json path> <key>
-  python3 - "$1" "$2" <<'PY'
-import json
-import sys
-
-path, want_key = sys.argv[1], sys.argv[2]
-try:
-    data = json.load(open(path, encoding="utf-8"))
+    links = json.load(open(path, encoding="utf-8"))
 except (FileNotFoundError, json.JSONDecodeError):
     sys.exit(1)
-for layer in data.get("layers", []):
-    record = layer.get("records", {}).get(want_key)
-    if record is not None:
-        sys.exit(0 if record.get("needs_vscode_guard") else 1)
-sys.exit(1)
+sys.exit(0 if dest in links else 1)
 PY
+}
+
+# Undo every link the installer made, for a clean slate between sections:
+# every symlink under $HOME that points into the repo, plus the links record,
+# then move each <name>.bak back to <name> where nothing is left in its place
+# (what a manual undo does). Without that, a tool installer that writes a
+# fresh rc file before the symlink step meets an old .bak, and the installer
+# rightly refuses to overwrite it.
+reset_home() {
+  find "$HOME" -xdev -type l -lname "$DOTFILES/*" -delete 2>/dev/null
+  rm -f "$RECORD"
+  local bak
+  while IFS= read -r -d '' bak; do
+    [[ -e "${bak%.bak}" || -L "${bak%.bak}" ]] || mv "$bak" "${bak%.bak}"
+  done < <(find "$HOME" -xdev -name '*.bak' -type f -print0 2>/dev/null)
 }
 
 echo "=== 1. Fresh personal install (--harness=claude) ==="
@@ -108,7 +67,7 @@ code=$?
 cat /tmp/install.out
 check "exit code 0 or 1 (0/1 = ok-with-skips, not a hard error)" \
   bash -c "[[ $code -eq 0 || $code -eq 1 ]]"
-check "manifest recorded profile=personal" manifest_has run profile=personal
+check "links record names ~/.vimrc" record_has "$HOME/.vimrc"
 check "$HOME/.vimrc symlinks into repo" bash -c '[[ "$(readlink -f ~/.vimrc)" == "'"$DOTFILES"'/vim/.vimrc" ]]'
 check "$HOME/.zshrc symlinks into repo" bash -c '[[ "$(readlink -f ~/.zshrc)" == "'"$DOTFILES"'/zsh/.zshrc" ]]'
 check "$HOME/.claude/CLAUDE.md symlinks into repo" bash -c '[[ "$(readlink -f ~/.claude/CLAUDE.md)" == "'"$DOTFILES"'/claude/global-instructions.md" ]]'
@@ -131,11 +90,6 @@ check "Pi NOT wired (not in --harness)" bash -c '[[ ! -e ~/.pi/agent/settings.js
 
 echo ""
 echo "=== 1b. Re-run is idempotent — no re-download of the Nerd Font ==="
-# history.jsonl is append-only (manifest_init appends a new run marker rather
-# than truncating), and symlinks that already exist don't get re-recorded
-# (the was_link gate in symlink()) — so a second run here just adds another
-# run marker on top of run 1's records instead of erasing them. No
-# backup/restore of the manifest needed around this rerun.
 font_mtime_before="$(stat -c %Y ~/.local/share/fonts/JetBrainsMonoNerdFont/.nerd-fonts-version)"
 ./install.sh --harness=claude >/tmp/install-rerun.out 2>&1
 cat /tmp/install-rerun.out
@@ -144,20 +98,10 @@ check "version marker untouched by re-run (no re-download)" bash -c \
   "[[ '$font_mtime_before' -eq '$font_mtime_after' ]]"
 check "re-run skips already installed packages" bash -c \
   'grep -q "already installed" /tmp/install-rerun.out'
-check "history.jsonl now holds 2 run markers (run 1 + this rerun, nothing erased)" \
-  manifest_run_count 2
+check "links record still names ~/.vimrc after the re-run" record_has "$HOME/.vimrc"
 
 echo ""
-echo "=== 2. Rollback undoes the personal install ==="
-./install.sh --rollback >/tmp/rollback.out 2>&1
-cat /tmp/rollback.out
-check "manifest removed after rollback" bash -c '[[ ! -f "'"$MANIFEST"'" ]]'
-check "$HOME/.vimrc symlink removed" bash -c '[[ ! -e ~/.vimrc ]]'
-check "watchcommit symlink removed" bash -c '[[ ! -e ~/.local/bin/watchcommit ]]'
-check "watchcommit systemd unit symlink removed" bash -c '[[ ! -e ~/.config/systemd/user/watchcommit.service ]]'
-check "Nerd Font NOT removed by rollback (packages aren't rolled back)" bash -c \
-  '[[ -n "$(ls ~/.local/share/fonts/JetBrainsMonoNerdFont/*.ttf 2>/dev/null)" ]]'
-
+reset_home
 echo ""
 echo "=== 3. Pre-existing file gets backed up, not clobbered ==="
 echo "sentinel-content" >~/.vimrc
@@ -165,14 +109,18 @@ echo "sentinel-content" >~/.vimrc
 cat /tmp/install2.out
 check "original content preserved in .bak" bash -c '[[ "$(cat ~/.vimrc.bak)" == "sentinel-content" ]]'
 check "$HOME/.vimrc is now the symlink" bash -c '[[ -L ~/.vimrc ]]'
-check "manifest recorded file-backed-up for ~/.vimrc" manifest_has file-backed-up "dest=$HOME/.vimrc"
-check "manifest ALSO recorded symlink-created for ~/.vimrc" manifest_has symlink-created "dest=$HOME/.vimrc"
+check "links record names ~/.vimrc" record_has "$HOME/.vimrc"
 
-./install.sh --rollback >/tmp/rollback2.out 2>&1
-cat /tmp/rollback2.out
-check "rollback restores original content, not just removes symlink" bash -c '[[ "$(cat ~/.vimrc)" == "sentinel-content" ]]'
-check "backup file cleaned up after restore" bash -c '[[ ! -e ~/.vimrc.bak ]]'
+# A second real file with a .bak already there: skip, never clobber either.
 rm -f ~/.vimrc
+echo "second-content" >~/.vimrc
+./install.sh --harness=claude >/tmp/install2b.out 2>&1
+cat /tmp/install2b.out
+check "existing .bak is not overwritten" bash -c '[[ "$(cat ~/.vimrc.bak)" == "sentinel-content" ]]'
+check "the real file in the way is left as it was" bash -c '[[ "$(cat ~/.vimrc)" == "second-content" ]]'
+check "the skip names the existing backup" grep -q "already exists" /tmp/install2b.out
+rm -f ~/.vimrc ~/.vimrc.bak
+reset_home
 
 echo ""
 echo "=== 4. Work profile + Claude harness: exclusions ==="
@@ -192,7 +140,7 @@ guard_code=$?
 cat /tmp/guard.out
 check "plain run exits 2 (blocked)" bash -c "[[ $guard_code -eq 2 ]]"
 check "guard message mentions WORK" grep -q "provisioned as WORK" /tmp/guard.out
-check "manifest untouched by blocked run (still shows work)" manifest_has run profile=work
+check "work marker untouched by the blocked run" bash -c '[[ "$(cat "'"$MARKER"'")" == "work" ]]'
 
 echo ""
 echo "=== 6. --force overrides the guard ==="
@@ -200,12 +148,11 @@ echo "=== 6. --force overrides the guard ==="
 force_code=$?
 cat /tmp/force.out
 check "--force run does not get blocked" bash -c "[[ $force_code -eq 0 || $force_code -eq 1 ]]"
-check "--force run records profile=personal" manifest_has run profile=personal
 check "work marker is NOT reset by a forced personal run (next plain run is still blocked)" \
   bash -c '[[ "$(cat "'"$MARKER"'")" == "work" ]]'
 
 # Clean slate for the harness-focused scenarios below.
-./install.sh --rollback >/tmp/rollback3.out 2>&1
+reset_home
 rm -f "$MARKER"
 
 echo ""
@@ -219,8 +166,7 @@ check "unknown arg message names the bad flag" grep -q "unknown argument: --bogu
 help_code=$?
 check "--help exits 0" bash -c "[[ $help_code -eq 0 ]]"
 check "--help prints usage" grep -q "^usage:" /tmp/help.out
-check "--help documents --wipe" grep -q -- "--wipe" /tmp/help.out
-check "--help documents --uninstall" grep -q -- "--uninstall" /tmp/help.out
+check "--help no longer documents --rollback" bash -c '! grep -q -- "--rollback" /tmp/help.out'
 check "--help documents --check-links" grep -q -- "--check-links" /tmp/help.out
 
 ./install.sh >/tmp/noharness.out 2>&1
@@ -249,19 +195,12 @@ oldcopilot_code=$?
 check "old --copilot flag is rejected (hard cutover, no back-compat)" bash -c "[[ $oldcopilot_code -eq 2 ]]"
 check "old --copilot message is the generic unknown-argument path" grep -q "unknown argument: --copilot" /tmp/oldcopilot.out
 
-./install.sh --rollback --harness=claude >/tmp/rollbackharness.out 2>&1
-rollbackharness_code=$?
-check "--rollback combined with --harness is rejected" bash -c "[[ $rollbackharness_code -eq 2 ]]"
-check "rollback-must-be-alone message shown" grep -q "must be used alone" /tmp/rollbackharness.out
-
-./install.sh --rollback --profile=work >/tmp/rollbackprofile.out 2>&1
-rollbackprofile_code=$?
-check "--rollback combined with --profile=work is rejected" bash -c "[[ $rollbackprofile_code -eq 2 ]]"
-
-./install.sh --wipe >/tmp/wipealone.out 2>&1
-wipealone_code=$?
-check "--wipe without --rollback exits 2" bash -c "[[ $wipealone_code -eq 2 ]]"
-check "--wipe-without-rollback message shown" grep -q -- "--wipe can only be used with --rollback" /tmp/wipealone.out
+for removed in --rollback --wipe --uninstall --yes; do
+  ./install.sh "$removed" >/tmp/removed.out 2>&1
+  removed_code=$?
+  check "removed flag $removed exits 2" bash -c "[[ $removed_code -eq 2 ]]"
+  check "removed flag $removed is an unknown argument" grep -q "unknown argument: $removed" /tmp/removed.out
+done
 
 echo ""
 echo "=== 8. Harness opt-in: only the selected harness(es) get wired ==="
@@ -271,7 +210,7 @@ check "Claude Code wired" bash -c '[[ -L ~/.claude/CLAUDE.md ]]'
 check "Copilot NOT wired" bash -c '[[ ! -e ~/.copilot/copilot-instructions.md ]]'
 check "opencode NOT wired" bash -c '[[ ! -e ~/.config/opencode/opencode.jsonc ]]'
 check "Pi NOT wired" bash -c '[[ ! -e ~/.pi/agent/settings.json ]]'
-./install.sh --rollback >/tmp/rb-h1.out 2>&1
+reset_home
 
 ./install.sh --harness=claude,opencode >/tmp/harness-both.out 2>&1
 cat /tmp/harness-both.out
@@ -283,7 +222,7 @@ check "repeated --harness flags accumulate, not overwrite" \
 
 # --harness=claude --harness=copilot (repeated flag) must select BOTH, not
 # just the last one — the array-append fix from the redesign.
-./install.sh --rollback >/tmp/rb-h2.out 2>&1
+reset_home
 ./install.sh --harness=claude --harness=copilot >/tmp/harness-repeated.out 2>&1
 cat /tmp/harness-repeated.out
 check "repeated --harness=claude --harness=copilot selects claude" bash -c '[[ -L ~/.claude/CLAUDE.md ]]'
@@ -300,7 +239,7 @@ echo "=== 9. Additive-only: narrowing --harness on a later run doesn't uninstall
 cat /tmp/narrow.out
 check "Copilot files left in place after a narrower re-run (additive-only, no surprise uninstall)" \
   bash -c '[[ -e ~/.copilot/copilot-instructions.md ]]'
-./install.sh --rollback >/tmp/rb-h3.out 2>&1
+reset_home
 
 echo ""
 echo "=== 9b. Pi: harness combo wiring (agent-toolkit owns Pi's skills/prompts/extensions/settings.json now) ==="
@@ -323,8 +262,7 @@ check "pi guard-rails extension NOT wired by dotfiles (agent-toolkit's domain)" 
   '[[ ! -e ~/.pi/agent/extensions/guard-rails.ts ]]'
 check "pi dev-status-tool extension NOT wired by dotfiles (agent-toolkit's domain)" bash -c \
   '[[ ! -e ~/.pi/agent/extensions/dev-status-tool.ts ]]'
-./install.sh --rollback >/tmp/rb-h3b.out 2>&1
-check "pi AGENTS.md symlink removed by rollback" bash -c '[[ ! -e ~/.pi/agent/AGENTS.md ]]'
+reset_home
 
 echo ""
 echo "=== 10. opencode: dotfiles wires nothing (agent-toolkit's domain) ==="
@@ -342,7 +280,7 @@ check "opencode grill-me skill NOT wired by dotfiles (agent-toolkit's domain)" b
   '[[ ! -e ~/.config/opencode/skills/grill-me/SKILL.md ]]'
 check "opencode second-opinion skill NOT wired by dotfiles (agent-toolkit's domain)" bash -c \
   '[[ ! -e ~/.config/opencode/skills/second-opinion/SKILL.md ]]'
-./install.sh --rollback >/tmp/rb-oc1.out 2>&1
+reset_home
 
 rm -f "$MARKER"
 echo ""
@@ -362,384 +300,11 @@ check "--profile=work --harness=copilot,opencode is rejected the same way (openc
   bash -c "[[ $ocwork2_code -eq 2 ]]"
 
 echo ""
-echo "=== 11. Full-history rollback: undoes every past run, not just the most recent ==="
-# Clean slate: previous scenarios leave the opencode work-profile run in
-# place with no marker cleanup.
-./install.sh --rollback >/tmp/rb-pre11.out 2>&1
-rm -f "$MARKER"
-
-./install.sh --harness=claude >/tmp/multi-run-a.out 2>&1
-cat /tmp/multi-run-a.out
-check "run A: Claude Code wired" bash -c '[[ -L ~/.claude/CLAUDE.md ]]'
-
-# "run B" uses copilot, not opencode -- opencode wires nothing dotfiles-owned
-# any more (agent-toolkit's domain now), so it can't stand in for a second
-# run's dest here.
-./install.sh --harness=copilot >/tmp/multi-run-b.out 2>&1
-cat /tmp/multi-run-b.out
-check "run B: copilot wired" bash -c '[[ -L ~/.copilot/copilot-instructions.md ]]'
-check "history.jsonl recorded both runs (2 run markers, not overwritten by run B)" \
-  manifest_run_count 2
-check "history.jsonl still holds run A's claude symlink record after run B" \
-  manifest_has symlink-created "dest=$HOME/.claude/CLAUDE.md"
-
-./install.sh --rollback >/tmp/rollback-multi.out 2>&1
-cat /tmp/rollback-multi.out
-check "single rollback removes run A's files too (Claude), not just run B's" \
-  bash -c '[[ ! -e ~/.claude/CLAUDE.md ]]'
-check "single rollback removes run B's files (copilot)" \
-  bash -c '[[ ! -e ~/.copilot/copilot-instructions.md ]]'
-check "history.jsonl cleared after a full rollback" bash -c '[[ ! -f "'"$MANIFEST"'" ]]'
-
-echo ""
-echo "=== 12. Rollback skips and reports instead of aborting on the unexpected ==="
-echo "sentinel-content" >~/.vimrc
-./install.sh --harness=claude >/tmp/pre12.out 2>&1
-cat /tmp/pre12.out
-
-# Something else claims a path install.sh symlinked — rollback must not
-# blindly delete a symlink that no longer points where it left it.
-rm ~/.claude/CLAUDE.md
-ln -s /etc/hostname ~/.claude/CLAUDE.md
-
-# The backup install.sh made for the pre-existing ~/.vimrc gets removed out
-# from under rollback (manual cleanup, disk pressure, whatever) — rollback
-# must report this, not silently no-op or abort.
-rm -f ~/.vimrc.bak
-
-./install.sh --rollback >/tmp/rollback12.out 2>&1
-rollback12_code=$?
-cat /tmp/rollback12.out
-check "rollback exits 1 when steps are skipped" bash -c "[[ $rollback12_code -eq 1 ]]"
-check "reclaimed symlink is left alone, not deleted" \
-  bash -c '[[ "$(readlink ~/.claude/CLAUDE.md)" == /etc/hostname ]]'
-check "reclaimed-symlink skip is reported" grep -q "something else has claimed this path" /tmp/rollback12.out
-check "missing-backup skip is reported" grep -q "not found — already restored, or removed outside install.sh" /tmp/rollback12.out
-check "skip count summary printed" grep -q "rollback step(s) did not apply cleanly" /tmp/rollback12.out
-rm -f ~/.claude/CLAUDE.md ~/.vimrc
-
-echo ""
-echo "=== 13. --rollback --wipe: blank-slate rollback ==="
-# This container has no init system, so systemd --user is never reachable
-# here (either systemctl itself is absent, or the probe call fails with no
-# session bus to talk to) — deterministic in a plain `docker run` container,
-# not env flakiness. That means _wipe_watchcommit's "systemd --user is
-# unavailable" anomaly always fires once the watchcommit unit symlink
-# exists, which is exactly the real-world case this branch exists to cover
-# (a machine that provisioned watchcommit and no longer has systemd --user,
-# e.g. a fresh WSL distro without `enable-systemd` in /etc/wsl.conf yet).
-echo "sentinel-content" >~/.vimrc
-./install.sh --harness=claude >/tmp/pre-wipe.out 2>&1
-cat /tmp/pre-wipe.out
-check "$HOME/.vimrc backed up before the wipe scenario" bash -c '[[ -f ~/.vimrc.bak ]]'
-check "watchcommit unit symlinked before the wipe scenario" bash -c '[[ -L ~/.config/systemd/user/watchcommit.service ]]'
-
-mkdir -p ~/.local/share/nvim ~/.local/state/nvim ~/.cache/nvim
-touch ~/.local/share/nvim/sentinel ~/.local/state/nvim/sentinel ~/.cache/nvim/sentinel
-
-./install.sh --rollback --wipe --dry-run >/tmp/wipe-dry.out 2>&1
-wipedry_code=$?
-cat /tmp/wipe-dry.out
-check "--rollback --wipe --dry-run exits 1 (systemd-unavailable skip is reported even in preview)" \
-  bash -c "[[ $wipedry_code -eq 1 ]]"
-check "dry-run wipe leaves the backup in place" bash -c '[[ -f ~/.vimrc.bak ]]'
-check "dry-run wipe leaves ~/.vimrc symlinked, not deleted" bash -c '[[ -L ~/.vimrc ]]'
-check "dry-run wipe leaves nvim dirs in place" bash -c '[[ -f ~/.local/share/nvim/sentinel ]]'
-check "dry-run wipe previews backup deletion, not restoration" grep -q "would delete backup" /tmp/wipe-dry.out
-check "dry-run wipe previews nvim runtime dir removal" grep -q "would remove.*nvim (wipe)" /tmp/wipe-dry.out
-check "dry-run wipe surfaces the watchcommit systemd-unavailable skip" \
-  grep -q "systemd --user is unavailable" /tmp/wipe-dry.out
-
-./install.sh --rollback --wipe >/tmp/wipe-real.out 2>&1
-wipereal_code=$?
-cat /tmp/wipe-real.out
-check "--rollback --wipe exits 1 (systemd-unavailable skip pushes the tally to 1)" \
-  bash -c "[[ $wipereal_code -eq 1 ]]"
-check "wipe deletes the backup outright" bash -c '[[ ! -e ~/.vimrc.bak ]]'
-check "wipe removes ~/.vimrc entirely (not restored to sentinel content)" bash -c '[[ ! -e ~/.vimrc ]]'
-check "wipe reports deleting the backup, not restoring it" grep -q "deleted backup" /tmp/wipe-real.out
-check "wipe sweeps nvim share dir" bash -c '[[ ! -e ~/.local/share/nvim ]]'
-check "wipe sweeps nvim state dir" bash -c '[[ ! -e ~/.local/state/nvim ]]'
-check "wipe sweeps nvim cache dir" bash -c '[[ ! -e ~/.cache/nvim ]]'
-check "wipe reports the watchcommit systemd-unavailable skip" \
-  grep -q "systemd --user is unavailable" /tmp/wipe-real.out
-check "watchcommit unit symlink still removed by the normal manifest walk despite the skip" \
-  bash -c '[[ ! -e ~/.config/systemd/user/watchcommit.service ]]'
-check "history.jsonl removed after wipe" bash -c '[[ ! -f "'"$MANIFEST"'" ]]'
-check "state dir removed once empty after wipe" bash -c '[[ ! -d "'"$STATE_DIR"'" ]]'
-check "wipe's final message distinguishes it from plain rollback" grep -q "wiped to a blank slate" /tmp/wipe-real.out
-
-echo ""
-echo "=== 13b. --wipe with untracked state but no manifest (already-consumed history) ==="
-# Simulates the case the "no-manifest-wipe-behavior" decision exists for: a
-# second --wipe (or --wipe after an earlier plain --rollback already deleted
-# the manifest) still needs to sweep leftover untracked state instead of
-# hard-failing with "nothing to roll back". The watchcommit unit is already
-# gone at this point (removed above), so this run has nothing anomalous to
-# report and should exit cleanly.
-mkdir -p ~/.local/share/nvim
-touch ~/.local/share/nvim/sentinel
-./install.sh --rollback --wipe >/tmp/wipe-no-manifest.out 2>&1
-wipenomanifest_code=$?
-cat /tmp/wipe-no-manifest.out
-check "wipe with swept state but no manifest exits 0 (nothing recorded to skip)" \
-  bash -c "[[ $wipenomanifest_code -eq 0 ]]"
-check "wipe-no-manifest header explains the swept-but-no-history case" \
-  grep -q "Wipe swept untracked state" /tmp/wipe-no-manifest.out
-check "wipe-no-manifest actually removed the leftover nvim dir" bash -c '[[ ! -e ~/.local/share/nvim ]]'
-check "wipe-no-manifest did NOT print the generic nothing-to-roll-back error" \
-  bash -c '! grep -q "nothing to roll back" /tmp/wipe-no-manifest.out'
-
-echo ""
-echo "=== 13c. A third --wipe run with truly nothing left reports the plain error ==="
-./install.sh --rollback --wipe >/tmp/wipe-truly-empty.out 2>&1
-wipeempty_code=$?
-cat /tmp/wipe-truly-empty.out
-check "wipe with nothing left at all exits 1" bash -c "[[ $wipeempty_code -eq 1 ]]"
-check "wipe with nothing left reports the plain nothing-to-roll-back error" \
-  grep -q "nothing to roll back" /tmp/wipe-truly-empty.out
-
-echo ""
-echo "=== 14. --uninstall with no baseline refuses cleanly ==="
-# The rollback in section 13 already deleted baseline.json along with
-# everything else, so this container has no baseline at all right now.
-./install.sh --uninstall --yes >/tmp/uninstall-nobaseline.out 2>&1
-uninstall_none_code=$?
-cat /tmp/uninstall-nobaseline.out
-check "uninstall with no baseline exits 2" bash -c "[[ $uninstall_none_code -eq 2 ]]"
-check "uninstall with no baseline names nothing-to-uninstall-from" \
-  grep -q "nothing to uninstall from" /tmp/uninstall-nobaseline.out
-
-echo ""
-echo "=== 15. --uninstall: install uninstalls back to a clean baseline ==="
-# NOTE: by this point in the suite, apt packages and the Nerd Font were
-# already installed by earlier sections and never rolled back (--rollback
-# never touches packages) — so this "install" mostly re-confirms already-
-# present state rather than creating everything fresh. That's realistic
-# (a --uninstall on a machine that's been through several install.sh runs)
-# and is accounted for below: already-installed-unchanged packages and the
-# pre-existing Nerd Font directory are correctly *preserved*, not owned.
-#
-# A real interactive shell sources ~/.zshrc, which puts ~/.local/bin (uv,
-# oh-my-posh) on PATH — this non-interactive script doesn't, so it's added
-# explicitly here to match realistic usage for the probes below.
-export PATH="$HOME/.local/bin:$PATH"
-
-./install.sh --harness=claude >/tmp/uninstall-install.out 2>&1
-uninstall_install_code=$?
-cat /tmp/uninstall-install.out
-check "install for uninstall test exits 0 or 1" \
-  bash -c "[[ $uninstall_install_code -eq 0 || $uninstall_install_code -eq 1 ]]"
-check "baseline.json captured" bash -c '[[ -f "'"$STATE_DIR"'/baseline.json" ]]'
-
-# An artifact this installer never touched, planted after install — must
-# survive uninstall untouched (Completion Gate: "unrelated post-install
-# artifacts survive").
-echo "unrelated content" >~/my-own-notes.txt
-# An unrelated package, installed the same way a user would — must also
-# survive, since uninstall only ever acts on what its own transactions
-# recorded.
-if command -v apt-get >/dev/null 2>&1; then
-  UNRELATED_PKG=sl
-  # shellcheck disable=SC2024 # Redirect is to /tmp in the test container; parent shell owns the fd intentionally.
-  sudo apt-get install -y -qq "$UNRELATED_PKG" >/tmp/uninstall-unrelated-pkg.out 2>&1
-else
-  UNRELATED_PKG=cowsay
-  # shellcheck disable=SC2024 # Redirect is to /tmp in the test container; parent shell owns the fd intentionally.
-  sudo dnf install -y -q "$UNRELATED_PKG" >/tmp/uninstall-unrelated-pkg.out 2>&1
-fi
-
-./install.sh --uninstall --dry-run >/tmp/uninstall-dry.out 2>&1
-uninstall_dry_code=$?
-cat /tmp/uninstall-dry.out
-check "uninstall --dry-run exits 0 regardless of what's unresolved" \
-  bash -c "[[ $uninstall_dry_code -eq 0 ]]"
-check "uninstall --dry-run preflight lists owned items" grep -q "owned" /tmp/uninstall-dry.out
-check "uninstall --dry-run changed nothing (vimrc symlink still present)" \
-  bash -c '[[ -L ~/.vimrc ]]'
-
-./install.sh --uninstall --yes >/tmp/uninstall-real.out 2>&1
-uninstall_real_code=$?
-cat /tmp/uninstall-real.out
-# This container has no systemd (no systemctl on PATH), so every managed
-# service's probe always comes back "unknown" and the uninstall always
-# finishes with those services unresolved — exit 1, not 0. That's the
-# correct, specified behavior (systemd --user unavailable marks
-# service/linger unresolved, never treated as already-clean), not a test
-# bug: verify it's *specifically* the watchcommit systemd service key,
-# nothing else — update this count if a future service joins
-# MANAGED_SERVICES.
-check "uninstall exits 1 (only the systemd-unavailable service keys unresolved)" \
-  bash -c "[[ $uninstall_real_code -eq 1 ]]"
-check "preflight reports exactly one unresolved item" \
-  grep -q "unresolved (1):" /tmp/uninstall-real.out
-check "uninstall's unresolved item is the watchcommit systemd service key" bash -c \
-  'grep -A1 "unresolved (1):" /tmp/uninstall-real.out | grep -q "service:systemd/watchcommit"'
-check "uninstall removed the vimrc symlink" bash -c '[[ ! -e ~/.vimrc ]]'
-check "uninstall removed the zshrc symlink" bash -c '[[ ! -e ~/.zshrc ]]'
-check "uninstall removed the watchcommit shim symlink" bash -c '[[ ! -e ~/.local/bin/watchcommit ]]'
-check "pre-existing Nerd Font directory survives (preserved, not owned — it predates this install)" \
-  bash -c '[[ -e ~/.local/share/fonts/JetBrainsMonoNerdFont ]]'
-check "unrelated file survives uninstall" bash -c '[[ -f ~/my-own-notes.txt ]]'
-if command -v dpkg-query >/dev/null 2>&1; then
-  check "unrelated package survives uninstall" dpkg-query -W "$UNRELATED_PKG"
-else
-  check "unrelated package survives uninstall" rpm -q "$UNRELATED_PKG"
-fi
-check "baseline.json and blobs are retained (uninstall was incomplete)" \
-  bash -c '[[ -f "'"$STATE_DIR"'/baseline.json" ]]'
-
-echo ""
-echo "=== 15b. Retrying --uninstall with the two unresolved items still there is a no-op ==="
-# Nothing left for the file/directory/package/runtime phases to do (the
-# ledger already marked every actionable item complete on the previous
-# run) — this should re-report the exact same two unresolved items
-# without erroring or re-attempting anything already done.
-./install.sh --uninstall --yes >/tmp/uninstall-retry.out 2>&1
-uninstall_retry_code=$?
-cat /tmp/uninstall-retry.out
-check "uninstall retry still exits 1 (same unresolved service keys)" \
-  bash -c "[[ $uninstall_retry_code -eq 1 ]]"
-check "uninstall retry reports exactly two unresolved items, same as before" \
-  grep -q "unresolved (2):" /tmp/uninstall-retry.out
-check "uninstall retry's owned bucket never re-lists the already-removed vimrc symlink" bash -c \
-  "! awk '/^  owned \\(/{f=1;next} /^  [a-z]+ \\(/{f=0} f' /tmp/uninstall-retry.out | grep -q vimrc"
-
-echo ""
-echo "=== 16. --uninstall: Windows-side VS Code guard (mocked /mnt/c + tasklist.exe) ==="
-# Self-contained: real WSL interop isn't available in this container, so
-# /mnt/c, the Windows-side `code` CLI, and tasklist.exe are all stubbed.
-# Runs after the full 1-15b lifecycle, on a container that already has one
-# permanently-unresolved item (the systemd watchcommit service key) and a
-# retained baseline.json from
-# section 15's incomplete uninstall -- this section adds
-# to that state rather than assuming a clean machine.
-WIN_USER="$(id -un)"
-FAKE_MNT_C="/mnt/c"
-CODE_SHIM_DIR="$FAKE_MNT_C/Users/$WIN_USER/AppData/Local/vscode-shim"
-VSCODE_USER_DIR="$FAKE_MNT_C/Users/$WIN_USER/AppData/Roaming/Code/User"
-STUB_BIN_DIR="$HOME/.vscode-guard-stubs"
-
-# 16a. Fake Windows layout + code/tasklist.exe stubs on PATH.
-# /mnt is root-owned by default in the test image; the code shim's own
-# resolved path must live under /mnt/ for _vscode_wsl_user_dir's check.
-sudo mkdir -p "$CODE_SHIM_DIR" "$VSCODE_USER_DIR"
-sudo chown -R "$WIN_USER" "$FAKE_MNT_C"
-
-mkdir -p "$STUB_BIN_DIR"
-cat >"$CODE_SHIM_DIR/code" <<'SH'
-#!/usr/bin/env bash
-exit 0
-SH
-chmod +x "$CODE_SHIM_DIR/code"
-
-cat >"$STUB_BIN_DIR/tasklist.exe" <<'SH'
-#!/usr/bin/env bash
-if [[ -n "${FAKE_TASKLIST_CODE_RUNNING:-}" ]]; then
-  echo "Code.exe                     1234 Console                    1     50,000 K"
-else
-  echo "INFO: No tasks are running which match the specified criteria."
-fi
-exit 0
-SH
-chmod +x "$STUB_BIN_DIR/tasklist.exe"
-
-ORIGINAL_PATH="$PATH"
-export PATH="$STUB_BIN_DIR:$CODE_SHIM_DIR:$PATH"
-export WSL_DISTRO_NAME=FakeWSL
-
-check "fake code shim resolves on PATH" bash -c 'command -v code >/dev/null'
-check "fake tasklist.exe resolves on PATH" bash -c 'command -v tasklist.exe >/dev/null'
-
-# 16b. Re-run install so seed_vscode_settings seeds both files under the
-# fake Windows user dir and capture_uninstall_baseline tags them guarded.
-./install.sh --harness=claude >/tmp/vscode-guard-install.out 2>&1
-vscode_install_code=$?
-cat /tmp/vscode-guard-install.out
-check "install with VS Code stub exits 0 or 1" \
-  bash -c "[[ $vscode_install_code -eq 0 || $vscode_install_code -eq 1 ]]"
-check "settings.json seeded under the fake Windows user dir" \
-  bash -c '[[ -f "'"$VSCODE_USER_DIR"'/settings.json" ]]'
-check "keybindings.json seeded under the fake Windows user dir" \
-  bash -c '[[ -f "'"$VSCODE_USER_DIR"'/keybindings.json" ]]'
-check "baseline tags settings.json as VS Code guarded" \
-  baseline_key_guarded "$STATE_DIR/baseline.json" "file:$VSCODE_USER_DIR/settings.json"
-check "baseline tags keybindings.json as VS Code guarded" \
-  baseline_key_guarded "$STATE_DIR/baseline.json" "file:$VSCODE_USER_DIR/keybindings.json"
-
-# 16c. Dry-run preflight while tasklist.exe reports Code.exe running.
-export FAKE_TASKLIST_CODE_RUNNING=1
-./install.sh --uninstall --dry-run >/tmp/vscode-guard-dry.out 2>&1
-vscode_dry_code=$?
-cat /tmp/vscode-guard-dry.out
-check "uninstall --dry-run with VS Code running exits 0" \
-  bash -c "[[ $vscode_dry_code -eq 0 ]]"
-check "dry-run preflight flags settings.json as guarded" bash -c \
-  'grep "User/settings.json" /tmp/vscode-guard-dry.out | grep -Fq "Windows VS Code is running"'
-check "dry-run preflight flags keybindings.json as guarded" bash -c \
-  'grep "User/keybindings.json" /tmp/vscode-guard-dry.out | grep -Fq "Windows VS Code is running"'
-
-# 16d. Real uninstall while still "running" -- guard blocks removal.
-./install.sh --uninstall --yes >/tmp/vscode-guard-real1.out 2>&1
-vscode_real1_code=$?
-cat /tmp/vscode-guard-real1.out
-check "uninstall --yes with VS Code running exits 1 (guard blocks removal)" \
-  bash -c "[[ $vscode_real1_code -eq 1 ]]"
-check "settings.json still present (guard blocked removal)" \
-  bash -c '[[ -f "'"$VSCODE_USER_DIR"'/settings.json" ]]'
-check "keybindings.json still present (guard blocked removal)" \
-  bash -c '[[ -f "'"$VSCODE_USER_DIR"'/keybindings.json" ]]'
-# do_uninstall's "attempted but not completed" listing strips the "unresolved: "
-# prefix off the ledger outcome before printing it (partition(": ")[2]) --
-# assert on the reason text as actually printed, not the raw ledger string.
-check "attempted-but-not-completed lists settings.json as guard-unresolved" bash -c \
-  'grep "User/settings.json" /tmp/vscode-guard-real1.out | grep -Fq "Windows VS Code is running"'
-check "attempted-but-not-completed lists keybindings.json as guard-unresolved" bash -c \
-  'grep "User/keybindings.json" /tmp/vscode-guard-real1.out | grep -Fq "Windows VS Code is running"'
-
-# 16e. Flip to "not running". The dry-run directly confirms the guard
-# condition itself is now clear (annotation gone). A real `--uninstall --yes`
-# retry now also picks this up: execute_file_symlink_phase re-evaluates
-# any key whose ledger history shows a VS-Code-guard-block outcome,
-# regardless of the ledger's general done-state exclusion, so this is a
-# genuine second attempt -- not a ledger-stripped simulation of a first
-# one, which is what this section used to do before the guard's retry
-# behavior was fixed.
-unset FAKE_TASKLIST_CODE_RUNNING
-./install.sh --uninstall --dry-run >/tmp/vscode-guard-dry2.out 2>&1
-vscode_dry2_code=$?
-cat /tmp/vscode-guard-dry2.out
-check "uninstall --dry-run with VS Code not running exits 0" \
-  bash -c "[[ $vscode_dry2_code -eq 0 ]]"
-check "dry-run preflight no longer flags settings.json" bash -c \
-  '! grep "User/settings.json" /tmp/vscode-guard-dry2.out | grep -Fq "Windows VS Code is running"'
-check "dry-run preflight no longer flags keybindings.json" bash -c \
-  '! grep "User/keybindings.json" /tmp/vscode-guard-dry2.out | grep -Fq "Windows VS Code is running"'
-
-./install.sh --uninstall --yes >/tmp/vscode-guard-real2.out 2>&1
-vscode_real2_code=$?
-cat /tmp/vscode-guard-real2.out
-check "uninstall --yes with VS Code not running (real retry) still exits 1 (systemd item still unresolved)" \
-  bash -c "[[ $vscode_real2_code -eq 1 ]]"
-check "settings.json removed once the guard genuinely allows it" \
-  bash -c '[[ ! -e "'"$VSCODE_USER_DIR"'/settings.json" ]]'
-check "keybindings.json removed once the guard genuinely allows it" \
-  bash -c '[[ ! -e "'"$VSCODE_USER_DIR"'/keybindings.json" ]]'
-check "baseline.json still retained (uninstall remains incomplete)" \
-  bash -c '[[ -f "'"$STATE_DIR"'/baseline.json" ]]'
-
-# Restore PATH/env so nothing from this section leaks into whatever runs
-# after it -- no current section relies on is_wsl being false, but this
-# is the only section that mutates either, so it cleans up after itself.
-export PATH="$ORIGINAL_PATH"
-unset WSL_DISTRO_NAME
-
-echo ""
 echo "=== 17. dir=true directory-glob rows (Fidelity local-skill-fork mechanism) ==="
 # Exercises the new links.toml dir=true row type end to end against a real
 # $HOME: per-file symlink creation (including a nested file), hidden/junk
 # file filtering, automatic orphan cleanup on a plain re-run, --check-links,
-# --rollback, and the destination-collision abort. The real repo does not
+# and the destination-collision abort. The real repo does not
 # ship a concrete dir=true row yet (deferred until a real local/ checkout
 # exists), so this section appends one to this container's own throwaway
 # copy of links.toml for its own duration, then restores the original.
@@ -808,21 +373,6 @@ check "collision names both sources" bash -c \
   'grep -q "claude/global-instructions.md" /tmp/dirtrue-collision.out && grep -q "local/claude/commands/collide.md" /tmp/dirtrue-collision.out'
 check "no symlink created at the colliding destination" bash -c '[[ ! -e "'"$DEST"'/collide.md" ]]'
 check "collision left the still-good sub/bar.md symlink untouched" bash -c '[[ -e "'"$DEST"'/sub/bar.md" ]]'
-
-echo ""
-echo "--- 17e. --rollback reverts the dir=true-expanded symlink ---"
-restore_links_toml
-cat >>"$DOTFILES/links.toml" <<'TOML'
-
-[[link]]
-src = "local/claude/commands"
-dir = true
-dest = "~/.claude/scenario-local-commands"
-harness = "claude"
-TOML
-./install.sh --rollback >/tmp/dirtrue-rollback.out 2>&1
-cat /tmp/dirtrue-rollback.out
-check "sub/bar.md symlink removed by rollback" bash -c '[[ ! -e "'"$DEST"'/sub/bar.md" ]]'
 
 restore_links_toml
 trap - EXIT

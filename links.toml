@@ -34,7 +34,7 @@
 #                    single-file row.
 #
 # Order is preserved: entries are processed top to bottom, so the install
-# log (and the rollback that replays it in reverse) reads in this order.
+# output reads in this order.
 #
 # Not here, because they need more than a static mapping — see install.py:
 #   * ~/.pi/agent/settings.json is copied once with drift reporting, never

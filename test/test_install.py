@@ -27,7 +27,6 @@ sys.path.insert(0, str(REPO_ROOT))
 sys.path.insert(0, str(REPO_ROOT / "claude" / "scripts"))
 
 
-import uninstall_state  # noqa: E402 — must follow sys.path.insert above
 import install  # noqa: E402 — must follow sys.path.insert above
 
 # ── fixtures ──────────────────────────────────────────────────────────────────
@@ -63,12 +62,9 @@ def make_ctx(
     profile="personal",
     dry_run=False,
     force=False,
-    wipe=False,
     no_nvim_pin=False,
     reseed=False,
     adopt=False,
-    uninstall=False,
-    yes=False,
     check_links=False,
     report_uninstalled=False,
     system="Linux",
@@ -81,12 +77,9 @@ def make_ctx(
         profile=profile,
         dry_run=dry_run,
         force=force,
-        wipe=wipe,
         no_nvim_pin=no_nvim_pin,
         reseed=reseed,
         adopt=adopt,
-        uninstall=uninstall,
-        yes=yes,
         check_links=check_links,
         report_uninstalled=report_uninstalled,
     )
@@ -95,38 +88,34 @@ def make_ctx(
         dotfiles=dotfiles,
         home=home,
         opts=opts,
-        manifest=install.Manifest(state_dir / "history.jsonl", dry_run=dry_run),
+        links_record=install.LinksRecord(state_dir / "links.json", dry_run=dry_run),
         reporter=install.Reporter(),
         system=system,
         is_wsl=is_wsl,
     )
 
 
-def history(ctx):
-    """Return the recorded history entries, oldest first."""
-    if not ctx.manifest.path.is_file():
-        return []
-    return ctx.manifest.entries()
+def recorded(ctx):
+    """Return the links record's ``{dest: src}`` for this run, in memory."""
+    return dict(ctx.links_record.links)
 
 
-def kinds(ctx, kind):
-    """Return every history entry of one kind."""
-    return [e for e in history(ctx) if e["kind"] == kind]
+def created(ctx):
+    """Return the recorded links as ``[{"dest", "src"}]`` entries."""
+    return [{"dest": dest, "src": src} for dest, src in recorded(ctx).items()]
 
 
 @pytest.fixture
 def offline_install(monkeypatch):
     """Neuter every step that would install software or touch a service.
 
-    Leaves the file-level steps (symlinks, seeds, marker, history) real, so
+    Leaves the file-level steps (symlinks, seeds, marker, links record) real, so
     a full ``run_install`` can be exercised end to end.
     """
     for name in (
         "install_mac_packages",
         "install_linux_packages",
-        "capture_service_baseline",
         "enable_managed_services",
-        "capture_git_hooks_path_baseline",
         "install_global_git_hooks_path",
         "load_watchcommit_agent",
         "import_rectangle_prefs",
@@ -174,24 +163,8 @@ def parse_error(argv, capsys):
             ["--profile=work", "--harness=copilot,opencode"],
             "--harness=opencode is not allowed with --profile=work",
         ),
-        (["--rollback", "--harness=claude"], "must be used alone"),
-        (["--rollback", "--profile=work"], "must be used alone"),
-        (["--rollback", "--force"], "must be used alone"),
-        (["--rollback", "--reseed"], "must be used alone"),
-        (["--rollback", "--adopt"], "must be used alone"),
         (["--adopt", "--reseed", "--harness=claude"], "cannot be used together"),
         (["--reseed"], "no --harness specified"),
-        # No --harness alongside --wipe, deliberately: exercises the
-        # parse_args ordering fix (the --wipe-without-rollback check must
-        # fire before the missing-harness check, not after).
-        (["--wipe"], "--wipe can only be used with --rollback"),
-        (["--uninstall", "--harness=claude"], "--uninstall must be used alone"),
-        (["--uninstall", "--rollback"], "--uninstall must be used alone"),
-        (["--uninstall", "--wipe"], "--uninstall must be used alone"),
-        (["--uninstall", "--profile=work"], "--uninstall must be used alone"),
-        (["--uninstall", "--force"], "--uninstall must be used alone"),
-        (["--uninstall", "--reseed"], "--uninstall must be used alone"),
-        (["--uninstall", "--adopt"], "--uninstall must be used alone"),
         (["--check-links", "--adopt"], "--check-links must be used alone"),
         (
             ["--report-uninstalled"],
@@ -201,20 +174,12 @@ def parse_error(argv, capsys):
             ["--report-uninstalled", "--harness=claude"],
             "--report-uninstalled can only be used with --check-links",
         ),
-        (["--uninstall", "--no-nvim-pin"], "--uninstall must be used alone"),
-        # --uninstall --rollback names the --uninstall conflict, not rollback's —
-        # the --uninstall-alone check runs first.
-        (["--rollback", "--uninstall"], "--uninstall must be used alone"),
-        (["--yes"], "--yes can only be used with --uninstall"),
-        (["--yes", "--harness=claude"], "--yes can only be used with --uninstall"),
         (["--harness=all,claude"], "--harness=all cannot be combined"),
         (["--harness=all", "--harness=claude"], "--harness=all cannot be combined"),
         # The mix is reported ahead of the unknown name.
         (["--harness=all,bogus"], "--harness=all cannot be combined"),
         (["--harness=all,"], "empty value"),
         (["--harness=ALL"], "unknown harness: ALL"),
-        (["--rollback", "--harness=all"], "must be used alone"),
-        (["--uninstall", "--harness=all"], "--uninstall must be used alone"),
     ],
 )
 def test_argument_errors_exit_2(argv, expected, capsys):
@@ -271,25 +236,6 @@ def test_error_messages_name_all(capsys):
     assert "or all" in err
 
 
-def test_uninstall_alone_parses():
-    opts = install.parse_args(["--uninstall"])
-    assert opts.uninstall is True
-    assert opts.yes is False
-
-
-def test_uninstall_with_yes_and_dry_run_parses():
-    opts = install.parse_args(["--uninstall", "--yes", "--dry-run"])
-    assert opts.uninstall is True
-    assert opts.yes is True
-    assert opts.dry_run is True
-
-
-def test_usage_documents_uninstall(capsys):
-    with pytest.raises(SystemExit):
-        install.parse_args(["--help"])
-    assert "--uninstall" in capsys.readouterr().out
-
-
 def test_legacy_depart_flag_is_rejected(capsys):
     code, err = parse_error(["--depart"], capsys)
     assert code == 2
@@ -301,25 +247,10 @@ def test_duplicate_harness_is_collapsed():
     assert opts.harnesses == ("claude",)
 
 
-def test_rollback_allows_only_dry_run():
-    opts = install.parse_args(["--rollback", "--dry-run"])
-    assert opts.rollback and opts.dry_run and opts.harnesses == ()
-
-
-def test_rollback_wipe_parses():
-    opts = install.parse_args(["--rollback", "--wipe"])
-    assert opts.rollback and opts.wipe and not opts.dry_run
-
-
-def test_rollback_wipe_dry_run_parses():
-    opts = install.parse_args(["--rollback", "--wipe", "--dry-run"])
-    assert opts.rollback and opts.wipe and opts.dry_run
-
-
 def test_defaults():
     opts = install.parse_args(["--harness=claude"])
     assert opts.profile == "personal"
-    assert not (opts.rollback or opts.force or opts.dry_run or opts.no_nvim_pin)
+    assert not (opts.force or opts.dry_run or opts.no_nvim_pin)
 
 
 def test_no_nvim_pin_flag_parses():
@@ -481,9 +412,7 @@ def test_symlink_creates_and_records(home):
 
     assert dest.is_symlink()
     assert Path(str(dest.resolve())) == src.resolve()
-    assert kinds(ctx, "symlink-created") == [
-        {"kind": "symlink-created", "dest": str(dest), "src": str(src)}
-    ]
+    assert recorded(ctx) == {str(dest): str(src)}
 
 
 def test_symlink_backs_up_existing_file(home):
@@ -497,13 +426,26 @@ def test_symlink_backs_up_existing_file(home):
     assert dest.is_symlink()
     backup = home / ".vimrc.bak"
     assert backup.read_text() == "sentinel-content\n"
-    assert kinds(ctx, "file-backed-up") == [
-        {"kind": "file-backed-up", "dest": str(dest), "backup": str(backup)}
-    ]
-    assert len(kinds(ctx, "symlink-created")) == 1
+    assert recorded(ctx) == {str(dest): str(src)}
 
 
-def test_symlink_rerun_is_a_noop_and_not_rerecorded(home):
+def test_symlink_never_overwrites_an_existing_backup(home):
+    ctx = make_ctx(home)
+    src = REPO_ROOT / "vim" / ".vimrc"
+    dest = home / ".vimrc"
+    dest.write_text("current\n")
+    backup = home / ".vimrc.bak"
+    backup.write_text("older original\n")
+
+    assert not install.symlink(ctx, src, dest)
+
+    assert dest.read_text() == "current\n"
+    assert backup.read_text() == "older original\n"
+    assert ctx.reporter.skipped
+    assert recorded(ctx) == {}
+
+
+def test_symlink_rerun_records_the_link_once(home):
     ctx = make_ctx(home)
     src = REPO_ROOT / "vim" / ".vimrc"
     dest = home / ".vimrc"
@@ -511,7 +453,7 @@ def test_symlink_rerun_is_a_noop_and_not_rerecorded(home):
     install.symlink(ctx, src, dest)
     install.symlink(ctx, src, dest)
 
-    assert len(kinds(ctx, "symlink-created")) == 1
+    assert recorded(ctx) == {str(dest): str(src)}
 
 
 def test_symlink_replaces_a_link_pointing_elsewhere(home):
@@ -523,9 +465,7 @@ def test_symlink_replaces_a_link_pointing_elsewhere(home):
     install.symlink(ctx, src, dest)
 
     assert Path(str(dest.readlink())) == src
-    # It was already a symlink, so the run that first created it owns the
-    # history entry — this one must not add a second.
-    assert kinds(ctx, "symlink-created") == []
+    assert recorded(ctx) == {str(dest): str(src)}
 
 
 def test_symlink_dry_run_changes_nothing(home, capsys):
@@ -536,7 +476,8 @@ def test_symlink_dry_run_changes_nothing(home, capsys):
     install.symlink(ctx, src, dest)
 
     assert not dest.exists()
-    assert not ctx.manifest.path.exists()
+    ctx.links_record.save()
+    assert not ctx.links_record.path.exists()
     assert "would link" in capsys.readouterr().out
 
 
@@ -634,7 +575,6 @@ def test_adopt_copies_live_claude_text_without_history_or_backup(
     assert drift == ""
     assert seed.read_bytes() == b'{"model":"live"}\n'
     assert seed.stat().st_mode & 0o777 == 0o640
-    assert not ctx.manifest.path.exists()
     assert not (home / ".claude" / "settings.json.bak").exists()
 
 
@@ -713,7 +653,6 @@ def test_adopt_copies_both_vscode_files_when_wsl_selected(tmp_path, home, monkey
     assert (vscode / "keybindings.json").read_text() == (
         '[{"key":"ctrl+a"},{"key":"ctrl+b"}]\n'
     )
-    assert not ctx.manifest.path.exists()
 
 
 def test_adopt_missing_live_file_is_a_silent_noop(tmp_path, home, monkeypatch):
@@ -745,7 +684,6 @@ def test_adopt_dry_run_does_not_change_seed(tmp_path, home, monkeypatch, capsys)
     assert drift == ""
     assert seed.read_text() == '{"model":"repo"}\n'
     assert "would adopt" in capsys.readouterr().out
-    assert not ctx.manifest.path.exists()
 
 
 def test_adopt_refuses_dirty_repo_seed(tmp_path, home, monkeypatch, capsys):
@@ -763,7 +701,6 @@ def test_adopt_refuses_dirty_repo_seed(tmp_path, home, monkeypatch, capsys):
     assert drift == "model"
     assert seed.read_text() == '{"model":"repo"}\n'
     assert "commit or stash" in capsys.readouterr().out
-    assert not ctx.manifest.path.exists()
 
 
 def test_adopt_refuses_untracked_repo_seed(tmp_path, home, monkeypatch, capsys):
@@ -845,38 +782,6 @@ def test_adopt_atomic_failure_preserves_seed(tmp_path, home, monkeypatch, capsys
     assert not list(seed.parent.glob(f".{seed.name}.adopt-*"))
 
 
-def test_manifest_entries_and_has_backup_with_no_history_file(home):
-    """Eval criterion 13: a fresh machine has no history.jsonl yet."""
-    ctx = make_ctx(home, harnesses=("claude",), reseed=True)
-    assert not ctx.manifest.path.exists()
-    assert ctx.manifest.entries() == []
-    assert ctx.manifest.has_backup(home / ".claude" / "settings.json") is False
-
-
-def test_manifest_entries_is_memoized_until_next_mutation(home, monkeypatch):
-    ctx = make_ctx(home, harnesses=("claude",))
-    ctx.manifest.record_package("foo")
-
-    read_calls = []
-    original_read_text = Path.read_text
-
-    def counting_read_text(self, *args, **kwargs):
-        if self == ctx.manifest.path:
-            read_calls.append(1)
-        return original_read_text(self, *args, **kwargs)
-
-    monkeypatch.setattr(Path, "read_text", counting_read_text)
-
-    first = ctx.manifest.entries()
-    second = ctx.manifest.entries()
-    assert first == second
-    assert len(read_calls) == 1, "a second entries() call must reuse the cache"
-
-    ctx.manifest.record_package("bar")
-    ctx.manifest.entries()
-    assert len(read_calls) == 2, "a mutation must invalidate the cache"
-
-
 def test_reseed_backs_up_and_overwrites_drifted_file(home):
     """Eval criterion 1."""
     seed = _reseed_repo_seed(home)
@@ -893,10 +798,6 @@ def test_reseed_backs_up_and_overwrites_drifted_file(home):
     assert drift == ""
     assert json.loads(backup.read_text())["model"] == "drifted-value"
     assert dest.read_text() == seed.read_text()
-    assert kinds(ctx, "file-backed-up") == [
-        {"kind": "file-backed-up", "dest": str(dest), "backup": str(backup)}
-    ]
-    assert kinds(ctx, "file-copied") == [{"kind": "file-copied", "dest": str(dest)}]
 
 
 def test_reseed_when_dest_missing_is_a_plain_copy(home):
@@ -909,8 +810,6 @@ def test_reseed_when_dest_missing_is_a_plain_copy(home):
     assert drift == ""
     assert dest.is_file()
     assert not (home / ".claude" / "settings.json.bak").exists()
-    assert kinds(ctx, "file-backed-up") == []
-    assert kinds(ctx, "file-copied") == [{"kind": "file-copied", "dest": str(dest)}]
 
 
 def test_reseed_noop_when_drift_is_empty(home):
@@ -932,8 +831,6 @@ def test_reseed_noop_when_drift_is_empty(home):
     assert drift == ""
     assert not (home / ".claude" / "settings.json.bak").exists()
     assert dest.read_text() == reformatted
-    assert kinds(reseed_ctx, "file-backed-up") == []
-    assert len(kinds(reseed_ctx, "file-copied")) == 1  # only the initial seed
 
 
 def test_reseed_dry_run_previews_fresh_backup_and_changes_nothing(home, capsys):
@@ -953,27 +850,6 @@ def test_reseed_dry_run_previews_fresh_backup_and_changes_nothing(home, capsys):
     assert "then reseed from settings.json" in out
     assert dest.read_text() == before
     assert not (home / ".claude" / "settings.json.bak").exists()
-    assert not ctx.manifest.path.exists()
-
-
-def test_reseed_dry_run_previews_already_backed_up(home, capsys):
-    """Eval criterion 4, already-backed-up variant."""
-    seed = _reseed_repo_seed(home)
-    dest = home / ".claude" / "settings.json"
-    dest.parent.mkdir(parents=True)
-    backup = home / ".claude" / "settings.json.bak"
-    dest.write_text(json.dumps({"model": "drifted-value"}))
-    backup.write_text("true-original\n")
-    make_ctx(home, harnesses=("claude",)).manifest.record_backup(dest, backup)
-
-    ctx = make_ctx(home, harnesses=("claude",), reseed=True, dry_run=True)
-    drift = _seed_claude(ctx, seed, dest)
-    out = capsys.readouterr().out
-
-    assert drift == ""
-    assert "already backed up" in out
-    assert backup.read_text() == "true-original\n"
-    assert dest.read_text() == json.dumps({"model": "drifted-value"})
 
 
 def test_reseed_dry_run_previews_foreign_backup_blocks_it(home, capsys):
@@ -991,7 +867,7 @@ def test_reseed_dry_run_previews_foreign_backup_blocks_it(home, capsys):
 
     assert drift != ""
     assert "would skip reseeding" in out
-    assert "resolve manually" in out
+    assert "remove or rename" in out
     assert backup.read_text() == "foreign\n"
     assert dest.read_text() == json.dumps({"model": "drifted-value"})
 
@@ -1011,11 +887,9 @@ def test_reseed_foreign_unrecorded_backup_blocks_reseed(home, capsys):
 
     assert drift != ""
     assert "SKIPPED" in out
-    assert "resolve manually" in out
+    assert "remove or rename" in out
     assert backup.read_text() == "foreign\n"
     assert dest.read_text() == json.dumps({"model": "drifted-value"})
-    assert kinds(ctx, "file-backed-up") == []
-    assert kinds(ctx, "file-copied") == []
 
 
 def test_reseed_backup_move_failure_is_skipped_not_raised(home, monkeypatch, capsys):
@@ -1036,8 +910,6 @@ def test_reseed_backup_move_failure_is_skipped_not_raised(home, monkeypatch, cap
     assert "SKIPPED" in out
     assert "reseed backup failed" in out
     assert dest.read_text() == json.dumps(live)
-    assert kinds(ctx, "file-backed-up") == []
-    assert kinds(ctx, "file-copied") == []
 
 
 def test_reseed_copy_failure_restores_dest_from_backup(home, monkeypatch, capsys):
@@ -1063,112 +935,6 @@ def test_reseed_copy_failure_restores_dest_from_backup(home, monkeypatch, capsys
     assert not (home / ".claude" / "settings.json.bak").exists()
     # The backup entry is still recorded (the physical move did succeed);
     # only the copy step failed and its recovery moved the file back.
-    assert len(kinds(ctx, "file-backed-up")) == 1
-    assert kinds(ctx, "file-copied") == []
-
-
-def test_reseed_recorded_backup_deleted_from_disk_takes_fresh_backup(home):
-    """Eval criterion 15: a recorded-but-deleted .bak is treated as state 1,
-    not silently skipped."""
-    seed = _reseed_repo_seed(home)
-    dest = home / ".claude" / "settings.json"
-    dest.parent.mkdir(parents=True)
-    stale_backup = home / ".claude" / "settings.json.bak"
-    live = json.loads(seed.read_text())
-    live["model"] = "drifted-value"
-    dest.write_text(json.dumps(live))
-    # A backup was recorded once, but the .bak file itself no longer exists.
-    make_ctx(home, harnesses=("claude",)).manifest.record_backup(dest, stale_backup)
-
-    ctx = make_ctx(home, harnesses=("claude",), reseed=True)
-    drift = _seed_claude(ctx, seed, dest)
-
-    assert drift == ""
-    assert json.loads(stale_backup.read_text())["model"] == "drifted-value"
-    assert dest.read_text() == seed.read_text()
-    assert len(kinds(ctx, "file-backed-up")) == 2
-    assert len(kinds(ctx, "file-copied")) == 1
-
-
-def test_two_consecutive_reseeds_then_rollback_restores_true_original(home):
-    """Eval criterion 7."""
-    seed = _reseed_repo_seed(home)
-    dest = home / ".claude" / "settings.json"
-    dest.parent.mkdir(parents=True)
-    dest.write_text(json.dumps({"model": "true-original"}))
-
-    ctx1 = make_ctx(home, harnesses=("claude",), reseed=True)
-    _seed_claude(ctx1, seed, dest)
-    assert dest.read_text() == seed.read_text()
-
-    live = json.loads(dest.read_text())
-    live["model"] = "intermediate-drift"
-    dest.write_text(json.dumps(live))
-
-    ctx2 = make_ctx(home, harnesses=("claude",), reseed=True)
-    _seed_claude(ctx2, seed, dest)
-    assert dest.read_text() == seed.read_text()
-
-    assert len(kinds(ctx2, "file-backed-up")) == 1
-    assert len(kinds(ctx2, "file-copied")) == 2
-
-    assert install.do_rollback(make_ctx(home)) == 0
-    assert json.loads(dest.read_text()) == {"model": "true-original"}
-
-
-def test_three_consecutive_reseeds_then_rollback_restores_true_original(home):
-    """Eval criterion 8: the invariant generalizes beyond the two-run case."""
-    seed = _reseed_repo_seed(home)
-    dest = home / ".claude" / "settings.json"
-    dest.parent.mkdir(parents=True)
-    dest.write_text(json.dumps({"model": "true-original"}))
-
-    for i in range(3):
-        ctx = make_ctx(home, harnesses=("claude",), reseed=True)
-        _seed_claude(ctx, seed, dest)
-        assert dest.read_text() == seed.read_text()
-        live = json.loads(dest.read_text())
-        live["model"] = f"intermediate-drift-{i}"
-        dest.write_text(json.dumps(live))
-
-    final_ctx = make_ctx(home, harnesses=("claude",), reseed=True)
-    _seed_claude(final_ctx, seed, dest)
-    assert len(kinds(final_ctx, "file-backed-up")) == 1
-    assert len(kinds(final_ctx, "file-copied")) == 4
-
-    assert install.do_rollback(make_ctx(home)) == 0
-    assert json.loads(dest.read_text()) == {"model": "true-original"}
-
-
-def test_bootstrap_then_single_reseed_then_rollback_restores_true_original(home):
-    """Eval criterion 14: the realistic sequence every real seed goes
-    through — a plain bootstrap copy, live edits, one --reseed, then
-    --rollback — not just the back-to-back-reseeds cases above. Regression
-    test for the do_rollback/_rollback_copy double-delete fix: without
-    ``restored_dests``, the original bootstrap's file-copied entry deletes
-    the just-restored true original a second time."""
-    seed = _reseed_repo_seed(home)
-    dest = home / ".claude" / "settings.json"
-
-    bootstrap_ctx = make_ctx(home, harnesses=("claude",))
-    _seed_claude(bootstrap_ctx, seed, dest)
-    assert kinds(bootstrap_ctx, "file-copied") == [
-        {"kind": "file-copied", "dest": str(dest)}
-    ]
-
-    live = json.loads(dest.read_text())
-    live["model"] = "live-edited-value"
-    dest.write_text(json.dumps(live))
-    true_original_content = dest.read_text()
-
-    reseed_ctx = make_ctx(home, harnesses=("claude",), reseed=True)
-    _seed_claude(reseed_ctx, seed, dest)
-    assert dest.read_text() == seed.read_text()
-    assert len(kinds(reseed_ctx, "file-copied")) == 2
-    assert len(kinds(reseed_ctx, "file-backed-up")) == 1
-
-    assert install.do_rollback(make_ctx(home)) == 0
-    assert dest.read_text() == true_original_content
 
 
 # ── vscode WSL seeding ───────────────────────────────────────────────────────
@@ -1203,10 +969,6 @@ def test_seed_vscode_settings_fresh_copy_records_manifest(home, monkeypatch):
         dest = vscode_dir / name
         assert dest.is_file() and not dest.is_symlink()
         assert dest.read_text() == (REPO_ROOT / "vscode" / name).read_text()
-    assert {e["dest"] for e in kinds(ctx, "file-copied")} == {
-        str(vscode_dir / "settings.json"),
-        str(vscode_dir / "keybindings.json"),
-    }
     assert all(drift == "" for _, (_, drift) in results)
 
 
@@ -1348,22 +1110,6 @@ def test_describe_settings_drift_identical_is_no_drift(tmp_path):
 # ── history + rollback ────────────────────────────────────────────────────────
 
 
-def test_history_accumulates_across_runs(home, links, offline_install):
-    # opencode wires nothing dotfiles-owned any more (that's agent-toolkit's
-    # domain now) -- copilot is "run B" instead, so this still proves a
-    # second run's dest lands in history alongside run A's.
-    ctx_a = make_ctx(home, harnesses=("claude",))
-    install.run_install(ctx_a, links)
-    ctx_b = make_ctx(home, harnesses=("copilot",))
-    install.run_install(ctx_b, links)
-
-    entries = history(ctx_b)
-    assert sum(1 for e in entries if e["kind"] == "run") == 2
-    dests = {e.get("dest") for e in entries}
-    assert str(home / ".claude" / "CLAUDE.md") in dests
-    assert str(home / ".copilot" / "copilot-instructions.md") in dests
-
-
 def test_run_install_never_provisions_node_or_npm_for_harnesses(
     home, links, offline_install, monkeypatch
 ):
@@ -1392,7 +1138,6 @@ def test_run_install_never_provisions_node_or_npm_for_harnesses(
     monkeypatch.setattr(install, "have", lambda name: True)
 
     ctx = make_ctx(home, harnesses=("claude", "copilot"))
-    ctx.uninstall_baseline = uninstall_state.Baseline()
     install.run_install(ctx, links)
 
     for cmd in calls:
@@ -1402,449 +1147,10 @@ def test_run_install_never_provisions_node_or_npm_for_harnesses(
         )
 
 
-def test_rollback_undoes_every_past_run(home, links, offline_install):
-    # Same copilot-as-run-B substitution as test_history_accumulates_across_runs.
-    install.run_install(make_ctx(home, harnesses=("claude",)), links)
-    install.run_install(make_ctx(home, harnesses=("copilot",)), links)
-
-    assert (home / ".claude" / "CLAUDE.md").is_symlink()
-    assert (home / ".copilot" / "copilot-instructions.md").is_symlink()
-
-    rollback = make_ctx(home)
-    assert install.do_rollback(rollback) == 0
-
-    # Run A's files, not just run B's.
-    assert not (home / ".claude" / "CLAUDE.md").exists()
-    assert not (home / ".vimrc").exists()
-    assert not (home / ".copilot" / "copilot-instructions.md").exists()
-    assert not rollback.manifest.path.exists()
-
-
-def test_rollback_restores_backed_up_file(home, links, offline_install):
-    (home / ".vimrc").write_text("sentinel-content\n")
-    install.run_install(make_ctx(home, harnesses=("claude",)), links)
-    assert (home / ".vimrc").is_symlink()
-
-    assert install.do_rollback(make_ctx(home)) == 0
-
-    assert (home / ".vimrc").read_text() == "sentinel-content\n"
-    assert not (home / ".vimrc.bak").exists()
-
-
-def test_rollback_leaves_a_reclaimed_symlink_alone(
-    home, links, offline_install, capsys
-):
-    install.run_install(make_ctx(home, harnesses=("claude",)), links)
-
-    claimed = home / ".claude" / "CLAUDE.md"
-    claimed.unlink()
-    claimed.symlink_to("/etc/hostname")
-
-    code = install.do_rollback(make_ctx(home))
-    out = capsys.readouterr().out
-
-    assert code == 1
-    assert claimed.readlink() == Path("/etc/hostname")
-    assert "something else has claimed this path" in out
-    assert "rollback step(s) did not apply cleanly" in out
-
-
-def test_rollback_reports_a_missing_backup(home, links, offline_install, capsys):
-    (home / ".vimrc").write_text("sentinel-content\n")
-    install.run_install(make_ctx(home, harnesses=("claude",)), links)
-    (home / ".vimrc.bak").unlink()
-
-    code = install.do_rollback(make_ctx(home))
-    out = capsys.readouterr().out
-
-    assert code == 1
-    assert "not found — already restored, or removed outside install.sh" in out
-
-
-def test_duplicate_backup_entry_is_not_reported_twice(home, capsys):
-    """A repeat backup/rollback/reinstall cycle leaves two entries for one path.
-
-    The second (older) one is already satisfied by the first restore, so it
-    must not be reported as a missing-backup anomaly.
-    """
-    ctx = make_ctx(home)
-    dest = home / ".vimrc"
-    backup = home / ".vimrc.bak"
-    dest.write_text("original\n")
-    dest.rename(backup)
-    ctx.manifest.record_backup(dest, backup)
-    ctx.manifest.record_backup(dest, backup)
-
-    code = install.do_rollback(make_ctx(home))
-    out = capsys.readouterr().out
-
-    assert code == 0
-    assert dest.read_text() == "original\n"
-    assert "SKIPPED" not in out
-
-
-def test_rollback_never_uninstalls_packages(home, capsys):
-    ctx = make_ctx(home)
-    ctx.manifest.init_run("personal")
-    ctx.manifest.record_package("ripgrep")
-
-    assert install.do_rollback(make_ctx(home)) == 0
-    assert "package left installed (profile-independent): ripgrep" in (
-        capsys.readouterr().out
-    )
-
-
-def test_rollback_dry_run_changes_nothing(home, links, offline_install, capsys):
-    install.run_install(make_ctx(home, harnesses=("claude",)), links)
-
-    preview = make_ctx(home, dry_run=True)
-    assert install.do_rollback(preview) == 0
-    out = capsys.readouterr().out
-
-    assert "Dry run complete" in out
-    assert (home / ".claude" / "CLAUDE.md").is_symlink()
-    assert preview.manifest.path.is_file()
-
-
-def test_rollback_without_history_exits_1(home, capsys):
-    assert install.do_rollback(make_ctx(home)) == 1
-    assert "nothing to roll back" in capsys.readouterr().err
-
-
 # ── --rollback --wipe ────────────────────────────────────────────────────────
 
 
-def _disable_systemctl(monkeypatch):
-    """Make the watchcommit-wipe gate see systemd --user as unavailable.
-
-    Only safe for tests with no unit symlink on disk at all (the no-manifest
-    cases below, which never call ``run_install``): ``_wipe_service``
-    checks ``unit_path.is_symlink()`` before ever calling ``have()``, so
-    with no symlink this never fires and never touches ``run_command``.
-    Tests that *do* run a real install first (``links.toml`` records real
-    watchcommit.service symlinks for
-    personal+linux, and ``offline_install`` only stubs the install-time
-    ``enable_managed_services`` call, not the symlinks themselves) must use
-    ``_watchcommit_available`` instead — forcing
-    systemd "unavailable" against a real unit symlink is a genuine anomaly
-    (SKIPPED, exit 1) by design, not a quiet no-op, so it would wrongly
-    fail unrelated assertions about backup deletion or nvim-dir sweeping.
-    """
-    monkeypatch.setattr(install, "have", lambda exe: exe != "systemctl")
-
-
-def _watchcommit_available(monkeypatch, *, probe_ok=True, disable_ok=True):
-    """Stub systemd as available and record the calls _wipe_managed_services makes.
-
-    Recognizes a disable call for any unit in ``install.MANAGED_SERVICES``
-    (not just watchcommit's) — stays strict otherwise: a disable call naming
-    an unrecognized unit still raises, same as any other unexpected command.
-    """
-    calls: list[list[str]] = []
-    units = {service.unit for service in install.MANAGED_SERVICES}
-
-    def _stub(cmd, *, shell=False, capture=False):
-        argv = list(cmd)
-        calls.append(argv)
-        if argv == ["systemctl", "--user", "show-environment"]:
-            return install.CommandResult(probe_ok)
-        if (
-            len(argv) == 5
-            and argv[:4] == ["systemctl", "--user", "disable", "--now"]
-            and argv[4] in units
-        ):
-            return install.CommandResult(disable_ok)
-        raise AssertionError(f"unexpected command: {argv!r}")
-
-    monkeypatch.setattr(install, "have", lambda exe: exe == "systemctl")
-    monkeypatch.setattr(install, "run_command", _stub)
-    return calls
-
-
-def test_wipe_deletes_backup_instead_of_restoring(
-    home, links, offline_install, monkeypatch
-):
-    (home / ".vimrc").write_text("sentinel-content\n")
-    install.run_install(make_ctx(home, harnesses=("claude",)), links)
-    assert (home / ".vimrc").is_symlink()
-
-    _watchcommit_available(monkeypatch)
-    assert install.do_rollback(make_ctx(home, wipe=True)) == 0
-
-    assert not (home / ".vimrc").exists()
-    assert not (home / ".vimrc.bak").exists()
-
-
-def test_wipe_dry_run_does_not_delete_backup(home, links, offline_install, monkeypatch):
-    (home / ".vimrc").write_text("sentinel-content\n")
-    install.run_install(make_ctx(home, harnesses=("claude",)), links)
-
-    _watchcommit_available(monkeypatch)
-    assert install.do_rollback(make_ctx(home, wipe=True, dry_run=True)) == 0
-
-    assert (home / ".vimrc").is_symlink()
-    assert (home / ".vimrc.bak").is_file()
-
-
-def test_wipe_missing_backup_reports_wipe_wording(
-    home, links, offline_install, capsys, monkeypatch
-):
-    (home / ".vimrc").write_text("sentinel-content\n")
-    install.run_install(make_ctx(home, harnesses=("claude",)), links)
-    (home / ".vimrc.bak").unlink()
-
-    _watchcommit_available(monkeypatch)
-    code = install.do_rollback(make_ctx(home, wipe=True))
-    out = capsys.readouterr().out
-
-    assert code == 1
-    assert "not found — already wiped, or removed outside install.sh" in out
-    assert "already restored" not in out
-
-
-def test_wipe_sweeps_nvim_dirs(home, links, offline_install, monkeypatch):
-    install.run_install(make_ctx(home, harnesses=("claude",)), links)
-    nvim_dirs = [
-        home / ".local" / "share" / "nvim",
-        home / ".local" / "state" / "nvim",
-        home / ".cache" / "nvim",
-    ]
-    for path in nvim_dirs:
-        path.mkdir(parents=True)
-        (path / "sentinel").write_text("x\n")
-
-    _watchcommit_available(monkeypatch)
-    assert install.do_rollback(make_ctx(home, wipe=True)) == 0
-
-    for path in nvim_dirs:
-        assert not path.exists()
-
-
-def test_rollback_without_wipe_leaves_nvim_dirs_alone(home, links, offline_install):
-    install.run_install(make_ctx(home, harnesses=("claude",)), links)
-    nvim_dir = home / ".local" / "share" / "nvim"
-    nvim_dir.mkdir(parents=True)
-    (nvim_dir / "sentinel").write_text("x\n")
-
-    assert install.do_rollback(make_ctx(home)) == 0
-
-    assert nvim_dir.is_dir()
-
-
-def test_wipe_dry_run_leaves_nvim_dirs_alone(home, links, offline_install, monkeypatch):
-    install.run_install(make_ctx(home, harnesses=("claude",)), links)
-    nvim_dir = home / ".local" / "share" / "nvim"
-    nvim_dir.mkdir(parents=True)
-    (nvim_dir / "sentinel").write_text("x\n")
-
-    _watchcommit_available(monkeypatch)
-    assert install.do_rollback(make_ctx(home, wipe=True, dry_run=True)) == 0
-
-    assert nvim_dir.is_dir()
-    assert (nvim_dir / "sentinel").is_file()
-
-
-def test_wipe_disables_watchcommit_service(home, links, offline_install, monkeypatch):
-    install.run_install(make_ctx(home, harnesses=("claude",)), links)
-    unit = home / ".config" / "systemd" / "user" / "watchcommit.service"
-    assert unit.is_symlink()
-
-    calls = _watchcommit_available(monkeypatch)
-
-    assert install.do_rollback(make_ctx(home, wipe=True)) == 0
-    assert ["systemctl", "--user", "disable", "--now", "watchcommit.service"] in calls
-
-
-def test_wipe_dry_run_previews_watchcommit_disable(
-    home, links, offline_install, monkeypatch, capsys
-):
-    install.run_install(make_ctx(home, harnesses=("claude",)), links)
-
-    calls = _watchcommit_available(monkeypatch)
-
-    assert install.do_rollback(make_ctx(home, wipe=True, dry_run=True)) == 0
-    out = capsys.readouterr().out
-
-    assert "would disable+stop the watchcommit systemd user service" in out
-    assert [
-        "systemctl",
-        "--user",
-        "disable",
-        "--now",
-        "watchcommit.service",
-    ] not in calls
-
-
-def test_plain_rollback_does_not_touch_watchcommit(
-    home, links, offline_install, monkeypatch
-):
-    install.run_install(make_ctx(home, harnesses=("claude",)), links)
-
-    calls = _watchcommit_available(monkeypatch)
-
-    assert install.do_rollback(make_ctx(home)) == 0
-    assert calls == []
-
-
-def test_wipe_watchcommit_noop_when_never_installed(
-    home, links, offline_install, monkeypatch
-):
-    install.run_install(make_ctx(home, harnesses=("claude",), profile="work"), links)
-    unit = home / ".config" / "systemd" / "user" / "watchcommit.service"
-    assert not unit.exists()
-
-    calls = _watchcommit_available(monkeypatch)
-
-    assert install.do_rollback(make_ctx(home, wipe=True, profile="work")) == 0
-    assert calls == []
-
-
-def test_wipe_watchcommit_anomaly_when_systemd_unavailable(
-    home, links, offline_install, monkeypatch, capsys
-):
-    install.run_install(make_ctx(home, harnesses=("claude",)), links)
-    unit = home / ".config" / "systemd" / "user" / "watchcommit.service"
-    assert unit.is_symlink()
-
-    _watchcommit_available(monkeypatch, probe_ok=False)
-
-    code = install.do_rollback(make_ctx(home, wipe=True))
-    out = capsys.readouterr().out
-
-    assert code == 1
-    assert "SKIPPED" in out
-
-
-def test_wipe_watchcommit_anomaly_counts_as_swept_with_no_manifest(
-    home, monkeypatch, capsys
-):
-    """A probe failure is a real anomaly, not a silent no-op, even with
-    nothing else to roll back — it must still push the exit code to 1
-    instead of falling through to the plain "nothing to roll back" error."""
-    unit = home / ".config" / "systemd" / "user" / "watchcommit.service"
-    unit.parent.mkdir(parents=True)
-    fake_src = home / ".fake-unit-source"
-    fake_src.write_text("x\n")
-    unit.symlink_to(fake_src)
-
-    _watchcommit_available(monkeypatch, probe_ok=False)
-
-    code = install.do_rollback(make_ctx(home, wipe=True))
-    captured = capsys.readouterr()
-
-    assert code == 1
-    assert "SKIPPED" in captured.out
-    assert "nothing to roll back" not in captured.out
-    assert "nothing to roll back" not in captured.err
-
-
-def test_wipe_no_manifest_sweeps_nvim_dirs(home, monkeypatch):
-    nvim_dir = home / ".local" / "share" / "nvim"
-    nvim_dir.mkdir(parents=True)
-    (nvim_dir / "sentinel").write_text("x\n")
-
-    _disable_systemctl(monkeypatch)
-    code = install.do_rollback(make_ctx(home, wipe=True))
-
-    assert code == 0
-    assert not nvim_dir.exists()
-
-
-def test_wipe_no_manifest_dry_run_sweeps_preview(home, monkeypatch, capsys):
-    nvim_dir = home / ".local" / "share" / "nvim"
-    nvim_dir.mkdir(parents=True)
-    (nvim_dir / "sentinel").write_text("x\n")
-
-    _disable_systemctl(monkeypatch)
-    code = install.do_rollback(make_ctx(home, wipe=True, dry_run=True))
-    out = capsys.readouterr().out
-
-    assert code == 0
-    assert nvim_dir.is_dir()
-    assert "would remove" in out
-    assert "nothing to roll back" not in out
-
-
-def test_wipe_no_manifest_and_nothing_to_sweep_still_errors(home, monkeypatch, capsys):
-    _disable_systemctl(monkeypatch)
-    code = install.do_rollback(make_ctx(home, wipe=True))
-    err = capsys.readouterr().err
-
-    assert code == 1
-    assert "nothing to roll back" in err
-
-
-def test_wipe_no_manifest_dry_run_and_nothing_to_sweep_still_errors(
-    home, monkeypatch, capsys
-):
-    _disable_systemctl(monkeypatch)
-    code = install.do_rollback(make_ctx(home, wipe=True, dry_run=True))
-    err = capsys.readouterr().err
-
-    assert code == 1
-    assert "nothing to roll back" in err
-
-
-def test_wipe_removes_empty_state_dir(home, links, offline_install, monkeypatch):
-    install.run_install(make_ctx(home, harnesses=("claude",)), links)
-    state_dir = home / ".local" / "state" / "dotfiles"
-    assert state_dir.is_dir()
-
-    _watchcommit_available(monkeypatch)
-    assert install.do_rollback(make_ctx(home, wipe=True)) == 0
-
-    assert not state_dir.exists()
-
-
-def test_wipe_dry_run_previews_empty_state_dir_removal(
-    home, links, offline_install, monkeypatch, capsys
-):
-    install.run_install(make_ctx(home, harnesses=("claude",)), links)
-    state_dir = home / ".local" / "state" / "dotfiles"
-
-    _watchcommit_available(monkeypatch)
-    assert install.do_rollback(make_ctx(home, wipe=True, dry_run=True)) == 0
-    out = capsys.readouterr().out
-
-    assert state_dir.is_dir()
-    assert f"would remove empty state directory {state_dir}" in out
-
-
-def test_plain_rollback_leaves_state_dir_even_if_empty(home, links, offline_install):
-    install.run_install(make_ctx(home, harnesses=("claude",)), links)
-    state_dir = home / ".local" / "state" / "dotfiles"
-
-    assert install.do_rollback(make_ctx(home)) == 0
-
-    assert state_dir.is_dir()
-
-
-def test_history_survives_a_malformed_line(home):
-    ctx = make_ctx(home)
-    ctx.manifest.init_run("personal")
-    with open(ctx.manifest.path, "a", encoding="utf-8") as handle:
-        handle.write("not json at all\n")
-    ctx.manifest.record_package("tmux")
-
-    entries = ctx.manifest.entries()
-    assert [e["kind"] for e in entries] == ["run", "package-installed"]
-
-
 # ── work-profile guard and marker ─────────────────────────────────────────────
-
-
-def test_work_run_writes_marker_and_rollback_resets_it(home, links, offline_install):
-    ctx = make_ctx(home, harnesses=("claude",), profile="work")
-    install.run_install(ctx, links)
-
-    assert ctx.profile_marker.read_text().strip() == "work"
-    assert install.work_guard_blocks(make_ctx(home, profile="personal"))
-    assert not install.work_guard_blocks(make_ctx(home, profile="personal", force=True))
-    assert not install.work_guard_blocks(make_ctx(home, profile="work"))
-
-    install.do_rollback(make_ctx(home))
-    assert not ctx.profile_marker.exists()
-    assert not install.work_guard_blocks(make_ctx(home, profile="personal"))
 
 
 def test_guard_is_inert_without_a_marker(home):
@@ -1885,7 +1191,6 @@ def test_full_dry_run_touches_nothing(home, links, offline_install):
 
     assert not (home / ".vimrc").exists()
     assert not (home / ".claude").exists()
-    assert not ctx.manifest.path.exists()
 
 
 def test_exit_status_is_1_when_a_step_was_skipped(home, links, offline_install):
@@ -2060,8 +1365,7 @@ def test_install_neovim_fallback_no_pin_noop_when_already_good(home, monkeypatch
         monkeypatch, have_nvim=True, version_output="NVIM v0.11.6", runtime_ok=True
     )
     install._install_neovim_fallback(ctx)
-    assert kinds(ctx, "package-installed") == []
-    assert kinds(ctx, "symlink-created") == []
+    assert recorded(ctx) == {}
     assert not any(argv[0] in ("curl", "tar") for argv in calls)
 
 
@@ -2082,9 +1386,6 @@ def test_install_neovim_fallback_pins_by_default_even_when_system_nvim_good(
     assert (prefix / "bin" / "nvim").read_text() == "fake nvim binary\n"
     assert shim.is_symlink()
 
-    packages = kinds(ctx, "package-installed")
-    assert len(packages) == 1
-    assert install.NEOVIM_FALLBACK_VERSION in packages[0]["name"]
 
 
 def test_install_neovim_fallback_noop_when_already_pinned(home, monkeypatch):
@@ -2115,8 +1416,7 @@ def test_install_neovim_fallback_noop_when_already_pinned(home, monkeypatch):
     install._install_neovim_fallback(ctx)
 
     assert calls == [[str(shim), "--version"]]
-    assert kinds(ctx, "package-installed") == []
-    assert kinds(ctx, "symlink-created") == []
+    assert recorded(ctx) == {}
 
 
 def test_install_neovim_fallback_no_pin_still_rescues_when_broken(home, monkeypatch):
@@ -2128,9 +1428,6 @@ def test_install_neovim_fallback_no_pin_still_rescues_when_broken(home, monkeypa
     )
     install._install_neovim_fallback(ctx)
 
-    packages = kinds(ctx, "package-installed")
-    assert len(packages) == 1
-    assert install.NEOVIM_FALLBACK_VERSION in packages[0]["name"]
 
 
 def test_install_neovim_fallback_installs_when_too_old(home, monkeypatch):
@@ -2146,13 +1443,8 @@ def test_install_neovim_fallback_installs_when_too_old(home, monkeypatch):
     assert shim.is_symlink()
     assert shim.resolve() == (prefix / "bin" / "nvim").resolve()
 
-    packages = kinds(ctx, "package-installed")
-    assert len(packages) == 1
-    assert install.NEOVIM_FALLBACK_VERSION in packages[0]["name"]
 
-    symlinks = kinds(ctx, "symlink-created")
-    assert len(symlinks) == 1
-    assert symlinks[0]["dest"] == str(shim)
+    assert list(recorded(ctx)) == [str(shim)]
 
 
 def test_install_neovim_fallback_download_failure_skips(home, monkeypatch, capsys):
@@ -2163,8 +1455,7 @@ def test_install_neovim_fallback_download_failure_skips(home, monkeypatch, capsy
     out = capsys.readouterr().out
     assert "download/extract failed" in out
     assert ctx.neovim_fallback_failure is not None
-    assert kinds(ctx, "package-installed") == []
-    assert kinds(ctx, "symlink-created") == []
+    assert recorded(ctx) == {}
     assert not (home / ".local" / "opt" / "neovim").exists()
 
 
@@ -2180,167 +1471,6 @@ def test_install_neovim_fallback_unsupported_arch_skips(home, monkeypatch, capsy
     assert calls == []
 
 
-def test_install_neovim_fallback_replaces_stale_prefix(home, monkeypatch):
-    """An unrecorded stale prefix self-heals: TREE_UNRECORDED still proceeds
-    (see meta-guard-nvim-fallback-clobber's asymmetric verdict design)."""
-    ctx = make_ctx(home)
-    ctx.uninstall_baseline = uninstall_state.Baseline()
-    prefix = home / ".local" / "opt" / "neovim"
-    (prefix / "bin").mkdir(parents=True)
-    (prefix / "bin" / "nvim").write_text("stale old binary\n")
-    (prefix / "STALE_MARKER").write_text("x\n")
-
-    _stub_neovim_fallback(monkeypatch, have_nvim=False)
-    install._install_neovim_fallback(ctx)
-
-    assert (prefix / "bin" / "nvim").read_text() == "fake nvim binary\n"
-    assert not (prefix / "STALE_MARKER").exists()
-
-
-def test_install_neovim_fallback_replaces_incomplete_prefix(home, monkeypatch):
-    ctx = make_ctx(home)
-    ctx.uninstall_baseline = uninstall_state.Baseline()
-    prefix = home / ".local" / "opt" / "neovim"
-    (prefix / "bin").mkdir(parents=True)  # interrupted install: no nvim binary
-
-    _stub_neovim_fallback(monkeypatch, have_nvim=False)
-    install._install_neovim_fallback(ctx)
-
-    assert (prefix / "bin" / "nvim").read_text() == "fake nvim binary\n"
-
-
-def test_install_neovim_fallback_replaces_unchanged_recorded_prefix(home, monkeypatch):
-    """TREE_UNCHANGED: a prefix that still matches its recorded manifest is
-    removed and replaced, same as an unrecorded one — the common reinstall
-    case."""
-    ctx = make_ctx(home)
-    ctx.uninstall_baseline = uninstall_state.Baseline()
-    prefix = home / ".local" / "opt" / "neovim"
-    (prefix / "bin").mkdir(parents=True)
-    (prefix / "bin" / "nvim").write_text("previous fallback binary\n")
-    uninstall_state.record_installed_tree(ctx.uninstall_baseline, prefix)
-
-    _stub_neovim_fallback(monkeypatch, have_nvim=False)
-    install._install_neovim_fallback(ctx)
-
-    assert (prefix / "bin" / "nvim").read_text() == "fake nvim binary\n"
-
-
-def test_install_neovim_fallback_blocks_on_modified_recorded_prefix(
-    home, monkeypatch, capsys
-):
-    """TREE_MODIFIED: a recorded prefix that no longer matches (the user
-    added something) is left untouched, not silently destroyed — the fix
-    for meta-guard-nvim-fallback-clobber's incident class."""
-    ctx = make_ctx(home)
-    ctx.uninstall_baseline = uninstall_state.Baseline()
-    prefix = home / ".local" / "opt" / "neovim"
-    (prefix / "bin").mkdir(parents=True)
-    (prefix / "bin" / "nvim").write_text("previous fallback binary\n")
-    uninstall_state.record_installed_tree(ctx.uninstall_baseline, prefix)
-    (prefix / "my-own-plugin.lua").write_text("-- mine\n")
-
-    calls = _stub_neovim_fallback(monkeypatch, have_nvim=False)
-    install._install_neovim_fallback(ctx)
-
-    out = capsys.readouterr().out
-    assert "may contain changes you made after installing" in out
-    assert ctx.neovim_fallback_failure is not None
-    assert (prefix / "bin" / "nvim").read_text() == "previous fallback binary\n"
-    assert (prefix / "my-own-plugin.lua").read_text() == "-- mine\n"
-    assert kinds(ctx, "package-installed") == []
-    # tmp_dir cleanup still runs even though the install is skipped
-    assert any(argv[0] == "curl" for argv in calls)
-    assert any(argv[0] == "tar" for argv in calls)
-
-
-def test_install_neovim_fallback_blocks_on_modified_recorded_symlink(
-    home, monkeypatch, capsys
-):
-    """A symlinked prefix goes through the same verdict check as a
-    directory -- TREE_MODIFIED blocks it too, not just the directory case."""
-    ctx = make_ctx(home)
-    ctx.uninstall_baseline = uninstall_state.Baseline()
-    prefix = home / ".local" / "opt" / "neovim"
-    real_dir = home / "custom-neovim-build"
-    (real_dir / "bin").mkdir(parents=True)
-    (real_dir / "bin" / "nvim").write_text("custom build\n")
-    uninstall_state.record_installed_tree(ctx.uninstall_baseline, prefix)  # recorded as a dir
-    prefix.parent.mkdir(parents=True)
-    prefix.symlink_to(real_dir)  # now a symlink -- mismatches the recording
-
-    _stub_neovim_fallback(monkeypatch, have_nvim=False)
-    install._install_neovim_fallback(ctx)
-
-    out = capsys.readouterr().out
-    assert "may contain changes you made after installing" in out
-    assert prefix.is_symlink()
-    assert prefix.resolve() == real_dir.resolve()
-
-
-def test_install_neovim_fallback_replaces_unrecorded_symlink(home, monkeypatch):
-    """An unrecorded symlink self-heals (unlinked, not blocked) -- proves
-    the non-directory branch's TREE_UNRECORDED path doesn't hit a
-    shutil.rmtree-on-non-directory error."""
-    ctx = make_ctx(home)
-    ctx.uninstall_baseline = uninstall_state.Baseline()
-    prefix = home / ".local" / "opt" / "neovim"
-    real_dir = home / "elsewhere"
-    real_dir.mkdir(parents=True)
-    prefix.parent.mkdir(parents=True)
-    prefix.symlink_to(real_dir)
-
-    _stub_neovim_fallback(monkeypatch, have_nvim=False)
-    install._install_neovim_fallback(ctx)
-
-    assert not prefix.is_symlink()
-    assert (prefix / "bin" / "nvim").read_text() == "fake nvim binary\n"
-
-
-def test_install_neovim_fallback_no_baseline_skips_when_prefix_exists(
-    home, monkeypatch, capsys
-):
-    """ctx.uninstall_baseline is None with an existing prefix fails safe
-    (skips) rather than falling through to an unguarded clobber -- this
-    branch is unreachable via a real run_install (see the module-level
-    comment at its call site) but must still fail safe if ever hit
-    directly, e.g. by a test or a future refactor."""
-    ctx = make_ctx(home)
-    assert ctx.uninstall_baseline is None
-    prefix = home / ".local" / "opt" / "neovim"
-    (prefix / "bin").mkdir(parents=True)
-    (prefix / "bin" / "nvim").write_text("existing binary\n")
-
-    calls = _stub_neovim_fallback(monkeypatch, have_nvim=False)
-    install._install_neovim_fallback(ctx)
-
-    out = capsys.readouterr().out
-    assert "no uninstall baseline available" in out
-    assert ctx.neovim_fallback_failure is not None
-    assert (prefix / "bin" / "nvim").read_text() == "existing binary\n"
-    assert any(argv[0] == "curl" for argv in calls)  # tmp_dir cleanup still ran
-
-
-def test_install_neovim_fallback_no_baseline_proceeds_when_prefix_absent(
-    home, monkeypatch
-):
-    """The no-baseline check must never fire when there's nothing at prefix
-    to protect -- a clean install proceeds regardless of
-    ctx.uninstall_baseline. This is the case an earlier draft of this fix
-    got wrong (gated the whole function on the baseline instead of just
-    the removal decision)."""
-    ctx = make_ctx(home)
-    assert ctx.uninstall_baseline is None
-    prefix = home / ".local" / "opt" / "neovim"
-    assert not prefix.exists()
-
-    _stub_neovim_fallback(monkeypatch, have_nvim=False)
-    install._install_neovim_fallback(ctx)
-
-    assert (prefix / "bin" / "nvim").read_text() == "fake nvim binary\n"
-    assert ctx.neovim_fallback_failure is None
-
-
 def test_install_neovim_fallback_dry_run(home, monkeypatch, capsys):
     ctx = make_ctx(home, dry_run=True)
     calls = _stub_neovim_fallback(monkeypatch, have_nvim=False)
@@ -2351,7 +1481,6 @@ def test_install_neovim_fallback_dry_run(home, monkeypatch, capsys):
     assert install.NEOVIM_FALLBACK_VERSION in out
     assert calls == []
     assert not (home / ".local" / "opt" / "neovim").exists()
-    assert kinds(ctx, "package-installed") == []
 
 
 def test_color_is_off_for_non_tty(monkeypatch):
@@ -2390,570 +1519,16 @@ def test_context_display_shortens_home(home):
 # ── uninstall baseline capture ──────────────────────────────────────────────
 
 
-def test_capture_uninstall_baseline_noop_on_mac(home, links):
-    ctx = make_ctx(home, system="Darwin")
-    install.capture_uninstall_baseline(ctx, links)
-    assert not uninstall_state.baseline_path(ctx.state_dir).exists()
-
-
-def test_capture_uninstall_baseline_noop_on_dry_run(home, links):
-    ctx = make_ctx(home, dry_run=True)
-    install.capture_uninstall_baseline(ctx, links)
-    assert not uninstall_state.baseline_path(ctx.state_dir).exists()
-
-
-def test_capture_uninstall_baseline_captures_rc_files_with_blobs(home, links):
-    (home / ".zshrc").write_text("original zshrc\n")
-    ctx = make_ctx(home)
-    install.capture_uninstall_baseline(ctx, links)
-
-    baseline = uninstall_state.load_baseline(ctx.state_dir)
-    assert baseline is not None
-    record = baseline.value_for(uninstall_state.file_key(home / ".zshrc"))
-    assert record["state"] == "present"
-    assert uninstall_state.read_blob(ctx.state_dir, record["blob"]) == b"original zshrc\n"
-
-    assert baseline.value_for(uninstall_state.file_key(home / ".bashrc")) == {"state": "absent"}
-
-
-def test_capture_uninstall_baseline_captures_link_destination_and_bak(home, links):
-    ctx = make_ctx(home, harnesses=("claude",))
-    install.capture_uninstall_baseline(ctx, links)
-    baseline = uninstall_state.load_baseline(ctx.state_dir)
-
-    dest = home / ".vimrc"
-    assert baseline.value_for(uninstall_state.file_key(dest)) == {"state": "absent"}
-    assert baseline.value_for(uninstall_state.symlink_key(dest)) == {"state": "absent"}
-    assert baseline.value_for(uninstall_state.file_key(dest.with_name(dest.name + ".bak"))) == {
-        "state": "absent"
-    }
-
-
-def test_capture_uninstall_baseline_captures_ancestor_directories(home, links):
-    ctx = make_ctx(home, harnesses=("claude",))
-    install.capture_uninstall_baseline(ctx, links)
-    baseline = uninstall_state.load_baseline(ctx.state_dir)
-    # ~/.local/bin is an ancestor of the uv/oh-my-posh/shim destinations.
-    assert baseline.value_for(uninstall_state.directory_key(home / ".local" / "bin")) == {
-        "state": "absent"
-    }
-
-
-def test_capture_uninstall_baseline_never_captures_claude_settings(home, links):
-    """dotfiles no longer owns ~/.claude/settings.json (agent-toolkit's
-    domain now) -- the uninstall baseline never tracks it, regardless of
-    harness selection. Supersedes two separate captures/skips tests that
-    used to document a real contrast here; there's no "captures" case left."""
-    for i, harnesses in enumerate((("claude",), ("opencode",))):
-        # A fresh home per case -- capture_uninstall_baseline loads any
-        # existing baseline first, so reusing one home/state_dir across
-        # cases would build on prior state instead of two clean captures.
-        case_home = home.parent / f"home{i}"
-        case_home.mkdir()
-        ctx = make_ctx(case_home, harnesses=harnesses)
-        install.capture_uninstall_baseline(ctx, links)
-        baseline = uninstall_state.load_baseline(ctx.state_dir)
-        dest = case_home / ".claude" / "settings.json"
-        assert baseline.value_for(uninstall_state.file_key(dest)) is None
-
-
-def test_capture_uninstall_baseline_captures_vscode_files_when_discoverable(
-    home, links, monkeypatch
-):
-    vscode_dir = home / "winappdata"
-    vscode_dir.mkdir()
-    monkeypatch.setattr(install, "_vscode_wsl_user_dir", lambda: vscode_dir)
-    ctx = make_ctx(home, is_wsl=True)
-    install.capture_uninstall_baseline(ctx, links)
-    baseline = uninstall_state.load_baseline(ctx.state_dir)
-
-    for name in (
-        "settings.json",
-        "keybindings.json",
-        "settings.json.bak",
-        "keybindings.json.bak",
-    ):
-        record = baseline.value_for(uninstall_state.file_key(vscode_dir / name))
-        assert record == {"state": "absent", "needs_vscode_guard": True}
-
-
-def test_capture_uninstall_baseline_skips_vscode_files_without_discovery(
-    home, links, monkeypatch
-):
-    monkeypatch.setattr(install, "_vscode_wsl_user_dir", lambda: None)
-    ctx = make_ctx(home, is_wsl=True)
-    install.capture_uninstall_baseline(ctx, links)
-    baseline = uninstall_state.load_baseline(ctx.state_dir)
-
-    for name in ("settings.json", "keybindings.json"):
-        assert baseline.value_for(uninstall_state.file_key(home / name)) is None
-
-
-def test_capture_uninstall_baseline_tree_manifests_font_and_neovim_prefix(home, links):
-    ctx = make_ctx(home)
-    install.capture_uninstall_baseline(ctx, links)
-    baseline = uninstall_state.load_baseline(ctx.state_dir)
-    font_dir = home / ".local" / "share" / "fonts" / "JetBrainsMonoNerdFont"
-    neovim_prefix = home / ".local" / "opt" / "neovim"
-    assert baseline.value_for(uninstall_state.directory_key(font_dir)) == {"state": "absent"}
-    assert baseline.value_for(uninstall_state.directory_key(neovim_prefix)) == {
-        "state": "absent"
-    }
-
-
-def test_capture_uninstall_baseline_captures_shared_nvim_dirs(home, links):
-    ctx = make_ctx(home)
-    install.capture_uninstall_baseline(ctx, links)
-    baseline = uninstall_state.load_baseline(ctx.state_dir)
-    for parts in uninstall_state.SHARED_NEOVIM_DIRS:
-        key = uninstall_state.directory_key(home.joinpath(*parts))
-        assert baseline.value_for(key) == {"state": "absent"}
-
-
-def test_capture_uninstall_baseline_captures_runtime_nvm(home, links):
-    ctx = make_ctx(home)
-    install.capture_uninstall_baseline(ctx, links)
-    baseline = uninstall_state.load_baseline(ctx.state_dir)
-    assert baseline.value_for(uninstall_state.runtime_key(home / ".nvm")) == {"state": "absent"}
-
-
-def test_capture_uninstall_baseline_first_layer_is_immutable_across_runs(home, links):
-    ctx = make_ctx(home)
-    install.capture_uninstall_baseline(ctx, links)  # first run: rc absent
-
-    (home / ".zshrc").write_text("added after baseline was captured")
-    install.capture_uninstall_baseline(ctx, links)  # second run
-
-    baseline = uninstall_state.load_baseline(ctx.state_dir)
-    # Still recorded as absent from the first (immutable) layer — a
-    # later-observed present value must never overwrite it.
-    assert baseline.value_for(uninstall_state.file_key(home / ".zshrc")) == {"state": "absent"}
-    assert len(baseline.layers) == 1  # nothing genuinely unrecorded to add
-
-
-def test_capture_uninstall_baseline_runs_via_run_install(home, links, offline_install):
-    ctx = make_ctx(home, harnesses=("claude",))
-    install.run_install(ctx, links)
-    assert uninstall_state.baseline_path(ctx.state_dir).is_file()
-
-
-def test_preflight_sees_harness_gated_files_despite_uninstall_having_no_harness(
-    home, links, offline_install
-):
-    """Regression test for a real bug caught only by a container run: --uninstall
-    is standalone (parse_args rejects --harness alongside it), so
-    ctx.opts.harnesses is always empty at uninstall time. build_preflight_report
-    must never re-derive "applicable" links.toml destinations from that empty
-    selection — every fast test happened to capture and recapture with the
-    same harness, so this was invisible until a real Ubuntu container showed
-    every claude-harness-gated file (~/.claude/CLAUDE.md, its commands)
-    silently falling out of the preflight report entirely. settings.json is
-    no longer part of this report at all -- dotfiles doesn't own that
-    destination any more (agent-toolkit's domain now)."""
-    ctx = make_ctx(home, harnesses=("claude",))
-    install.run_install(ctx, links)
-
-    # The real CLI shape: a --uninstall Options has no harnesses at all.
-    uninstall_ctx = make_ctx(home, harnesses=())
-    assert uninstall_ctx.opts.harnesses == ()
-
-    report = install.build_preflight_report(uninstall_ctx)
-    claude_md_key = uninstall_state.symlink_key(home / ".claude" / "CLAUDE.md")
-
-    assert claude_md_key in report
-    assert report[claude_md_key].bucket == "owned"
-    assert report[claude_md_key].action == "remove"
-
-
 # ── build_preflight_report: the two named restore reclassifications ────────
-
-
-def test_preflight_reclassifies_appended_rc_file_as_owned_restore(
-    home, links, offline_install
-):
-    (home / ".zshrc").write_text("original zshrc content\n")
-    ctx = make_ctx(home, harnesses=("claude",))
-    install.run_install(ctx, links)  # captures baseline with original content
-
-    # links.toml itself symlinks ~/.zshrc into the repo, so writing through
-    # the live symlink would edit the repo's own tracked file — unlink it
-    # first and replace it with a plain file simulating NVM/_install_uv/
-    # oh-my-posh appending to the rc file, without touching the checkout.
-    zshrc = home / ".zshrc"
-    assert zshrc.is_symlink()
-    zshrc.unlink()
-    zshrc.write_text("original zshrc content\nexport NVM_DIR=...\n")
-
-    report = install.build_preflight_report(make_ctx(home))
-    c = report[uninstall_state.file_key(zshrc)]
-    assert c.bucket == "owned"
-    assert c.action == "restore"
-
-
-def test_preflight_leaves_edited_rc_file_unresolved(home, links, offline_install):
-    (home / ".zshrc").write_text("original zshrc content\n")
-    ctx = make_ctx(home, harnesses=("claude",))
-    install.run_install(ctx, links)
-
-    # links.toml itself symlinks ~/.zshrc into the repo, so writing through
-    # the live symlink would edit the repo's own tracked file — unlink it
-    # first and replace it with a plain file to simulate an edited/replaced
-    # rc file without touching the checkout.
-    zshrc = home / ".zshrc"
-    assert zshrc.is_symlink()
-    zshrc.unlink()
-    zshrc.write_text("completely different content\n")
-
-    report = install.build_preflight_report(make_ctx(home))
-    c = report[uninstall_state.file_key(zshrc)]
-    assert c.bucket == "unresolved"
-
-
-def test_preflight_reclassifies_backed_up_then_symlinked_pair(
-    home, links, offline_install
-):
-    dest = home / ".vimrc"
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    dest.write_text("my own vimrc\n")
-    ctx = make_ctx(home, harnesses=("claude",))
-    install.run_install(ctx, links)  # backs dest up to .vimrc.bak, symlinks over it
-
-    assert dest.is_symlink()
-    backup = dest.with_name(dest.name + ".bak")
-    assert backup.read_text() == "my own vimrc\n"
-
-    report = install.build_preflight_report(make_ctx(home))
-    file_c = report[uninstall_state.file_key(dest)]
-    symlink_c = report[uninstall_state.symlink_key(dest)]
-    assert file_c.bucket == "owned"
-    assert file_c.action == "restore"
-    assert symlink_c.bucket == "owned"
-    assert symlink_c.action == "remove"
 
 
 # ── rollback deletes uninstall state ────────────────────────────────────────
 
 
-def test_real_rollback_deletes_baseline_and_blobs(home, links, offline_install):
-    (home / ".zshrc").write_text("x")
-    ctx = make_ctx(home, harnesses=("claude",))
-    install.run_install(ctx, links)
-    assert uninstall_state.baseline_path(ctx.state_dir).is_file()
-    assert list(ctx.state_dir.glob("baseline-snapshot-*.blob"))
-
-    install.do_rollback(make_ctx(home))
-
-    assert not uninstall_state.baseline_path(ctx.state_dir).exists()
-    assert not list(ctx.state_dir.glob("baseline-snapshot-*.blob"))
-
-
-def test_real_rollback_deletes_blobs_even_with_unparseable_baseline_json(
-    home, links, offline_install
-):
-    """The pinned glob fallback: baseline.json missing/empty/unparseable at
-    rollback time still deletes exactly baseline.json + baseline-snapshot-*.blob
-    — nothing else, since blob filenames are content-addressed and never
-    created by anything but this feature."""
-    (home / ".zshrc").write_text("x")
-    ctx = make_ctx(home, harnesses=("claude",))
-    install.run_install(ctx, links)
-    assert list(ctx.state_dir.glob("baseline-snapshot-*.blob"))
-
-    uninstall_state.baseline_path(ctx.state_dir).write_text("not valid json{")
-    assert uninstall_state.load_baseline(ctx.state_dir) is None  # confirms it's unparseable
-
-    install.do_rollback(make_ctx(home))
-
-    assert not uninstall_state.baseline_path(ctx.state_dir).exists()
-    assert not list(ctx.state_dir.glob("baseline-snapshot-*.blob"))
-
-
-def test_rollback_wipe_dry_run_preview_excludes_uninstall_state(
-    home, links, offline_install, monkeypatch, capsys
-):
-    (home / ".zshrc").write_text("x")
-    ctx = make_ctx(home, harnesses=("claude",))
-    install.run_install(ctx, links)
-
-    monkeypatch.setattr(
-        install,
-        "run_command",
-        lambda cmd, **k: install.CommandResult(True, ""),
-    )
-    code = install.do_rollback(make_ctx(home, wipe=True, dry_run=True))
-    out = capsys.readouterr().out
-
-    assert code == 0
-    assert f"would remove empty state directory {ctx.state_dir}" in out
-
-
 # ── execute_file_symlink_phase: VS Code process-running guard ──────────────
 
 
-def _vscode_guard_baseline_and_report(guarded_paths, unguarded_path):
-    """A baseline + preflight report with guarded and unguarded owned/remove
-    file: keys, for exercising execute_file_symlink_phase's guard directly
-    without a full install/capture pass."""
-    baseline = uninstall_state.Baseline()
-    records = {}
-    for p in (*guarded_paths, unguarded_path):
-        records[uninstall_state.file_key(p)] = {"state": "absent"}
-    for p in guarded_paths:
-        records[uninstall_state.file_key(p)]["needs_vscode_guard"] = True
-    baseline.add_layer("2024-01-01T00:00:00+00:00", records)
-
-    report = {
-        uninstall_state.file_key(p): uninstall_state.Classification(
-            uninstall_state.BUCKET_OWNED, uninstall_state.ACTION_REMOVE, "absent at baseline, now present"
-        )
-        for p in (*guarded_paths, unguarded_path)
-    }
-    return baseline, report
-
-
-def test_execute_file_symlink_phase_removes_guarded_key_when_not_running(
-    home, monkeypatch
-):
-    guarded = home / "settings.json"
-    guarded.write_text("x")
-    unguarded = home / ".vimrc"
-    unguarded.write_text("y")
-    baseline, report = _vscode_guard_baseline_and_report([guarded], unguarded)
-    ledger = uninstall_state.UninstallLedger(uninstall_state.uninstall_ledger_path(home / "state"))
-
-    monkeypatch.setattr(
-        install, "_vscode_process_running", lambda: False
-    )
-    install.execute_file_symlink_phase(make_ctx(home), baseline, report, ledger)
-
-    assert not guarded.exists()
-    assert not unguarded.exists()
-    outcomes = {e["key"]: e["outcome"] for e in ledger.entries()}
-    assert outcomes[uninstall_state.file_key(guarded)] == "ok"
-
-
-@pytest.mark.parametrize("running_value", [True, None])
-def test_execute_file_symlink_phase_leaves_guarded_key_unresolved_when_running_or_unknown(
-    home, monkeypatch, running_value
-):
-    guarded = home / "settings.json"
-    guarded.write_text("x")
-    unguarded = home / ".vimrc"
-    unguarded.write_text("y")
-    baseline, report = _vscode_guard_baseline_and_report([guarded], unguarded)
-    ledger = uninstall_state.UninstallLedger(uninstall_state.uninstall_ledger_path(home / "state"))
-
-    monkeypatch.setattr(
-        install, "_vscode_process_running", lambda: running_value
-    )
-    install.execute_file_symlink_phase(make_ctx(home), baseline, report, ledger)
-
-    assert guarded.exists()  # left alone
-    assert not unguarded.exists()  # unaffected — still removed
-    outcomes = {e["key"]: e["outcome"] for e in ledger.entries()}
-    assert outcomes[uninstall_state.file_key(guarded)].startswith(
-        install._VSCODE_GUARD_UNRESOLVED_PREFIX
-    )
-    assert "VS Code" in outcomes[uninstall_state.file_key(guarded)]
-    assert outcomes[uninstall_state.file_key(unguarded)] == "ok"
-
-
-def test_execute_file_symlink_phase_checks_process_running_exactly_once(
-    home, monkeypatch
-):
-    guarded_paths = [
-        home / n
-        for n in (
-            "settings.json",
-            "keybindings.json",
-            "settings.json.bak",
-            "keybindings.json.bak",
-        )
-    ]
-    for p in guarded_paths:
-        p.write_text("x")
-    unguarded = home / ".vimrc"
-    unguarded.write_text("y")
-    baseline, report = _vscode_guard_baseline_and_report(guarded_paths, unguarded)
-    ledger = uninstall_state.UninstallLedger(uninstall_state.uninstall_ledger_path(home / "state"))
-
-    calls = []
-
-    def _tracking_check():
-        calls.append(1)
-        return False
-
-    monkeypatch.setattr(
-        install, "_vscode_process_running", _tracking_check
-    )
-    install.execute_file_symlink_phase(make_ctx(home), baseline, report, ledger)
-
-    assert len(calls) == 1
-
-
-def test_execute_file_symlink_phase_never_checks_process_running_when_no_guarded_keys(
-    home, monkeypatch
-):
-    unguarded = home / ".vimrc"
-    unguarded.write_text("y")
-    baseline, report = _vscode_guard_baseline_and_report([], unguarded)
-    ledger = uninstall_state.UninstallLedger(uninstall_state.uninstall_ledger_path(home / "state"))
-
-    def _forbidden():
-        raise AssertionError("process check should not run without guarded keys")
-
-    monkeypatch.setattr(
-        install, "_vscode_process_running", _forbidden
-    )
-    install.execute_file_symlink_phase(make_ctx(home), baseline, report, ledger)
-    assert not unguarded.exists()
-
-
-def _vscode_guard_solo_baseline_and_report(guarded):
-    """A baseline + report for a single guarded owned/remove file: key,
-    for the retry-boundary tests below -- no unguarded companion key."""
-    baseline = uninstall_state.Baseline()
-    baseline.add_layer(
-        "2024-01-01T00:00:00+00:00",
-        {uninstall_state.file_key(guarded): {"state": "absent", "needs_vscode_guard": True}},
-    )
-    report = {
-        uninstall_state.file_key(guarded): uninstall_state.Classification(
-            uninstall_state.BUCKET_OWNED, uninstall_state.ACTION_REMOVE, "absent at baseline, now present"
-        )
-    }
-    return baseline, report
-
-
-def test_execute_file_symlink_phase_retries_guarded_key_after_close(home, monkeypatch):
-    guarded = home / "settings.json"
-    guarded.write_text("x")
-    baseline, report = _vscode_guard_solo_baseline_and_report(guarded)
-    ledger = uninstall_state.UninstallLedger(uninstall_state.uninstall_ledger_path(home / "state"))
-    ctx = make_ctx(home)
-    calls: list[bool | None] = []
-
-    def _running_then_closed():
-        result = True if not calls else False
-        calls.append(result)
-        return result
-
-    monkeypatch.setattr(
-        install, "_vscode_process_running", _running_then_closed
-    )
-    install.execute_file_symlink_phase(ctx, baseline, report, ledger)
-    assert guarded.exists()
-    assert uninstall_state.file_key(guarded) in ledger.completed_keys()
-
-    install.execute_file_symlink_phase(ctx, baseline, report, ledger)
-    assert not guarded.exists()
-    assert calls == [True, False]  # proves the second call genuinely re-checked
-
-
-def test_execute_file_symlink_phase_does_not_retry_guarded_key_after_unrelated_failure(
-    home, monkeypatch
-):
-    guarded = home / "settings.json"
-    guarded.write_text("x")
-    baseline, report = _vscode_guard_solo_baseline_and_report(guarded)
-    ledger = uninstall_state.UninstallLedger(uninstall_state.uninstall_ledger_path(home / "state"))
-    # Simulate a prior attempt that failed for a reason that has nothing to
-    # do with the VS Code guard (matches install._execute_remove_file's own
-    # OSError-outcome shape), not the guard's message.
-    ledger.record(
-        uninstall_state.file_key(guarded),
-        uninstall_state.ACTION_REMOVE,
-        "unresolved: could not remove file (mock)",
-    )
-
-    monkeypatch.setattr(
-        install, "_vscode_process_running", lambda: False
-    )
-    install.execute_file_symlink_phase(make_ctx(home), baseline, report, ledger)
-    assert guarded.exists()  # never retried -- not a guard-block outcome
-
-
-def test_execute_file_symlink_phase_stays_retryable_after_guard_then_unrelated_failure(
-    home, monkeypatch
-):
-    guarded = home / "settings.json"
-    guarded.write_text("x")
-    baseline, report = _vscode_guard_solo_baseline_and_report(guarded)
-    ledger = uninstall_state.UninstallLedger(uninstall_state.uninstall_ledger_path(home / "state"))
-    # A guard block, then a later unrelated failure -- both recorded,
-    # oldest first, matching the ledger's append-only history.
-    ledger.record(
-        uninstall_state.file_key(guarded),
-        uninstall_state.ACTION_REMOVE,
-        "unresolved [vscode-guard-blocked]: Windows VS Code is running (or "
-        "could not be verified) — close it first, then re-run --uninstall",
-    )
-    ledger.record(
-        uninstall_state.file_key(guarded),
-        uninstall_state.ACTION_REMOVE,
-        "unresolved: could not remove file (mock)",
-    )
-
-    monkeypatch.setattr(
-        install, "_vscode_process_running", lambda: False
-    )
-    install.execute_file_symlink_phase(make_ctx(home), baseline, report, ledger)
-    assert not guarded.exists()  # still retryable -- it was guard-blocked at least once
-
-
 # ── build_preflight_report: display-only VS Code guard annotation ──────────
-
-
-def test_vscode_guard_preflight_annotation_present_when_running_or_unknown(
-    home, monkeypatch
-):
-    guarded = home / "settings.json"
-    ctx = make_ctx(home)
-    baseline = uninstall_state.Baseline()
-    baseline.add_layer(
-        "2024-01-01T00:00:00+00:00",
-        {uninstall_state.file_key(guarded): {"state": "absent", "needs_vscode_guard": True}},
-    )
-    uninstall_state.save_baseline(ctx.state_dir, baseline)
-    report = {
-        uninstall_state.file_key(guarded): uninstall_state.Classification(
-            uninstall_state.BUCKET_OWNED, uninstall_state.ACTION_REMOVE, "absent at baseline, now present"
-        )
-    }
-
-    monkeypatch.setattr(
-        install, "_vscode_process_running", lambda: True
-    )
-    annotations = install._vscode_guard_preflight_annotations(ctx, report)
-
-    assert uninstall_state.file_key(guarded) in annotations
-    # Purely display-only: the stored Classification is untouched.
-    assert report[uninstall_state.file_key(guarded)] == uninstall_state.Classification(
-        uninstall_state.BUCKET_OWNED, uninstall_state.ACTION_REMOVE, "absent at baseline, now present"
-    )
-
-
-def test_vscode_guard_preflight_annotation_absent_when_not_running(home, monkeypatch):
-    guarded = home / "settings.json"
-    ctx = make_ctx(home)
-    baseline = uninstall_state.Baseline()
-    baseline.add_layer(
-        "2024-01-01T00:00:00+00:00",
-        {uninstall_state.file_key(guarded): {"state": "absent", "needs_vscode_guard": True}},
-    )
-    uninstall_state.save_baseline(ctx.state_dir, baseline)
-    report = {
-        uninstall_state.file_key(guarded): uninstall_state.Classification(
-            uninstall_state.BUCKET_OWNED, uninstall_state.ACTION_REMOVE, "absent at baseline, now present"
-        )
-    }
-
-    monkeypatch.setattr(
-        install, "_vscode_process_running", lambda: False
-    )
-    annotations = install._vscode_guard_preflight_annotations(ctx, report)
-
-    assert annotations == {}
 
 
 # ── do_uninstall: zero-evidence refusal, preflight, confirmation ──────────────
@@ -2973,442 +1548,17 @@ class _FakeStdin:
         return self._lines.readline()
 
 
-def test_do_uninstall_zero_evidence_refusal_exits_2(home, capsys):
-    code = install.do_uninstall(make_ctx(home))
-    assert code == 2
-    assert "no baseline" in capsys.readouterr().err
-
-
-def test_do_uninstall_dry_run_prints_preflight_and_exits_0(
-    home, links, offline_install, capsys
-):
-    ctx = make_ctx(home, harnesses=("claude",))
-    install.run_install(ctx, links)
-
-    code = install.do_uninstall(make_ctx(home, dry_run=True))
-    out = capsys.readouterr().out
-
-    assert code == 0
-    assert "Uninstall preflight" in out
-    assert "owned" in out
-
-
-def test_do_uninstall_dry_run_never_touches_stdin(
-    home, links, offline_install, monkeypatch
-):
-    """--dry-run always exits 0 regardless of TTY status and never prompts."""
-    ctx = make_ctx(home, harnesses=("claude",))
-    install.run_install(ctx, links)
-
-    def _boom():
-        raise AssertionError("dry-run must not check stdin")
-
-    monkeypatch.setattr(sys, "stdin", _FakeStdin(False))
-    monkeypatch.setattr(sys.stdin, "isatty", _boom)
-    code = install.do_uninstall(make_ctx(home, dry_run=True))
-    assert code == 0
-
-
-def test_do_uninstall_non_tty_real_run_without_yes_exits_2(
-    home, links, offline_install, monkeypatch, capsys
-):
-    ctx = make_ctx(home, harnesses=("claude",))
-    install.run_install(ctx, links)
-
-    monkeypatch.setattr(sys, "stdin", _FakeStdin(False))
-    code = install.do_uninstall(make_ctx(home))
-    assert code == 2
-    assert "non-interactive" in capsys.readouterr().err
-
-
-def test_do_uninstall_non_tty_real_run_without_yes_skips_preflight_dump(
-    home, links, offline_install, monkeypatch, capsys
-):
-    """A guaranteed-refusal run shouldn't bury the error under a preflight
-    report the user can't act on anyway -- the error must be the only
-    output, not the last line of a long dump."""
-    ctx = make_ctx(home, harnesses=("claude",))
-    install.run_install(ctx, links)
-
-    monkeypatch.setattr(sys, "stdin", _FakeStdin(False))
-    code = install.do_uninstall(make_ctx(home))
-    assert code == 2
-    out = capsys.readouterr().out
-    assert "owned (" not in out
-    assert "preserved (" not in out
-
-
-def test_do_uninstall_yes_bypasses_prompt_entirely(
-    home, links, offline_install, monkeypatch, capsys
-):
-    ctx = make_ctx(home, harnesses=("claude",))
-    install.run_install(ctx, links)
-
-    def _boom():
-        raise AssertionError("--yes must skip the confirmation prompt")
-
-    monkeypatch.setattr(sys, "stdin", _FakeStdin(False))
-    monkeypatch.setattr(sys.stdin, "isatty", _boom)
-    code = install.do_uninstall(make_ctx(home, yes=True))
-    out = capsys.readouterr().out
-    # Everything this fresh install created is absent-at-baseline, so a
-    # full uninstall succeeds and leaves no trace.
-    assert code == 0
-    assert "Uninstall complete" in out
-    assert not any(home.iterdir())
-
-
-def test_do_uninstall_correct_token_proceeds_past_confirmation(
-    home, links, offline_install, monkeypatch, capsys
-):
-    ctx = make_ctx(home, harnesses=("claude",))
-    install.run_install(ctx, links)
-
-    monkeypatch.setattr(sys, "stdin", _FakeStdin(True, "UNINSTALL\n"))
-    code = install.do_uninstall(make_ctx(home))
-    out = capsys.readouterr().out
-    assert code == 0
-    assert "Uninstall complete" in out
-    assert not any(home.iterdir())
-
-
-@pytest.mark.parametrize("token", ["nope\n", " UNINSTALL \n", "uninstall\n", ""])
-def test_do_uninstall_bad_token_exits_2(
-    home, links, offline_install, monkeypatch, capsys, token
-):
-    """Wrong token, surrounding whitespace, wrong case, or EOF all refuse."""
-    ctx = make_ctx(home, harnesses=("claude",))
-    install.run_install(ctx, links)
-
-    monkeypatch.setattr(sys, "stdin", _FakeStdin(True, token))
-    code = install.do_uninstall(make_ctx(home))
-    assert code == 2
-    assert "confirmation not received" in capsys.readouterr().err
-
-
-def test_do_uninstall_token_without_trailing_newline_still_matches(
-    home, links, offline_install, monkeypatch, capsys
-):
-    """Nothing to strip when input has no trailing LF at all — still a match."""
-    ctx = make_ctx(home, harnesses=("claude",))
-    install.run_install(ctx, links)
-
-    monkeypatch.setattr(sys, "stdin", _FakeStdin(True, "UNINSTALL"))
-    code = install.do_uninstall(make_ctx(home))
-    assert code == 0
-
-
 # ── do_uninstall execution: the two named restore cases, end to end ──────────
-
-
-def test_uninstall_restores_backed_up_then_symlinked_destination(
-    home, links, offline_install
-):
-    dest = home / ".vimrc"
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    dest.write_text("my own vimrc\n")
-    ctx = make_ctx(home, harnesses=("claude",))
-    install.run_install(ctx, links)
-    assert dest.is_symlink()
-
-    code = install.do_uninstall(make_ctx(home, yes=True))
-
-    assert code == 0
-    assert dest.is_file() and not dest.is_symlink()
-    assert dest.read_text() == "my own vimrc\n"
-    assert not dest.with_name(dest.name + ".bak").exists()
-
-
-def test_uninstall_restores_appended_rc_file(home, links, offline_install):
-    zshrc = home / ".zshrc"
-    zshrc.write_text("original zshrc content\n")
-    ctx = make_ctx(home, harnesses=("claude",))
-    install.run_install(ctx, links)  # baseline blob captures the original content
-
-    # links.toml symlinks ~/.zshrc into the repo; unlink first so writing
-    # the "appended" simulation doesn't touch the checkout (see the
-    # preflight reclassification tests' identical caveat).
-    assert zshrc.is_symlink()
-    zshrc.unlink()
-    zshrc.write_text("original zshrc content\nexport NVM_DIR=...\n")
-
-    code = install.do_uninstall(make_ctx(home, yes=True))
-
-    assert code == 0
-    assert zshrc.read_text() == "original zshrc content\n"
-
-
-def test_uninstall_leaves_unrelated_files_untouched(home, links, offline_install):
-    unrelated = home / "my-notes.txt"
-    unrelated.write_text("keep me\n")
-    ctx = make_ctx(home, harnesses=("claude",))
-    install.run_install(ctx, links)
-
-    code = install.do_uninstall(make_ctx(home, yes=True))
-
-    assert code == 0
-    assert unrelated.read_text() == "keep me\n"
 
 
 # ── wholesale tree removal is gated on the post-install manifest ──────────
 
 
-def _seed_installed_font_tree(home, *, record: bool):
-    """Put an installer-shaped font tree in place, optionally snapshotting it.
-
-    Mirrors what _install_nerd_font leaves behind, without downloading
-    anything. ``record=False`` reproduces a baseline captured before
-    post-install snapshotting existed.
-    """
-    font_dir = home / ".local" / "share" / "fonts" / "JetBrainsMonoNerdFont"
-    font_dir.mkdir(parents=True)
-    (font_dir / "JetBrainsMono-Regular.ttf").write_bytes(b"installer font")
-    (font_dir / ".nerd-fonts-version").write_text("3.4.0\n")
-
-    baseline = uninstall_state.load_baseline(home / ".local" / "state" / "dotfiles") or (
-        uninstall_state.Baseline()
-    )
-    if record:
-        uninstall_state.record_installed_tree(baseline, font_dir)
-    uninstall_state.save_baseline(home / ".local" / "state" / "dotfiles", baseline)
-    return font_dir
-
-
-def test_uninstall_removes_an_untouched_font_tree_wholesale(home, links, offline_install):
-    ctx = make_ctx(home, harnesses=("claude",))
-    install.run_install(ctx, links)
-    font_dir = _seed_installed_font_tree(home, record=True)
-
-    code = install.do_uninstall(make_ctx(home, yes=True))
-
-    assert code == 0
-    assert not font_dir.exists()
-
-
-def test_uninstall_preserves_a_font_tree_the_user_added_to(
-    home, links, offline_install, capsys
-):
-    """The data-loss regression: a font added after install must survive."""
-    ctx = make_ctx(home, harnesses=("claude",))
-    install.run_install(ctx, links)
-    font_dir = _seed_installed_font_tree(home, record=True)
-
-    mine = font_dir / "MyOwnFont.ttf"
-    mine.write_bytes(b"do not delete me")
-
-    code = install.do_uninstall(make_ctx(home, yes=True))
-    out = capsys.readouterr().out
-
-    assert code == 1
-    assert font_dir.exists()
-    assert mine.read_bytes() == b"do not delete me"
-    assert "tree changed since install" in out
-
-
-def test_uninstall_preserves_a_font_tree_with_no_recorded_manifest(
-    home, links, offline_install, capsys
-):
-    """An older baseline cannot prove the tree is untouched, so keep it."""
-    ctx = make_ctx(home, harnesses=("claude",))
-    install.run_install(ctx, links)
-    font_dir = _seed_installed_font_tree(home, record=False)
-
-    code = install.do_uninstall(make_ctx(home, yes=True))
-    out = capsys.readouterr().out
-
-    assert code == 1
-    assert font_dir.exists()
-    assert "no post-install manifest" in out
-
-
-def test_install_records_the_font_tree_manifest(home, links, monkeypatch):
-    """_install_nerd_font must snapshot what it produced."""
-    ctx = make_ctx(home)
-    ctx.uninstall_baseline = uninstall_state.Baseline()
-    font_dir = home / ".local" / "share" / "fonts" / "JetBrainsMonoNerdFont"
-
-    def fake_run(cmd, **kwargs):
-        if cmd and cmd[0] == "curl":
-            return install.CommandResult(True)
-        if cmd and cmd[0] == "unzip":
-            font_dir.mkdir(parents=True, exist_ok=True)
-            (font_dir / "JetBrainsMono-Regular.ttf").write_bytes(b"font")
-            return install.CommandResult(True)
-        return install.CommandResult(True)
-
-    monkeypatch.setattr(install, "run_command", fake_run)
-    install._install_nerd_font(ctx)
-
-    assert str(font_dir) in ctx.uninstall_baseline.installed_trees
-    assert uninstall_state.installed_tree_verdict(ctx.uninstall_baseline, font_dir) == (
-        uninstall_state.TREE_UNCHANGED
-    )
-
-
-def test_uninstall_retry_skips_already_ledger_completed_actions(
-    home, links, offline_install, monkeypatch
-):
-    ctx = make_ctx(home, harnesses=("claude",))
-    install.run_install(ctx, links)
-
-    baseline = uninstall_state.load_baseline(ctx.state_dir)
-    report = install.build_preflight_report(make_ctx(home))
-    ledger = uninstall_state.UninstallLedger(uninstall_state.uninstall_ledger_path(ctx.state_dir))
-    install.execute_file_symlink_phase(make_ctx(home), baseline, report, ledger)
-    completed_after_first_pass = ledger.completed_keys()
-    assert completed_after_first_pass  # the fresh install created plenty to remove
-
-    calls = []
-    real_remove = install._execute_remove_file
-
-    def _tracking_remove(path):
-        calls.append(path)
-        return real_remove(path)
-
-    monkeypatch.setattr(install, "_execute_remove_file", _tracking_remove)
-    install.execute_file_symlink_phase(make_ctx(home), baseline, report, ledger)
-
-    assert calls == []  # nothing already in the ledger was re-attempted
-
-
-def test_uninstall_second_lock_acquisition_refuses_while_first_is_live(
-    home, links, offline_install, monkeypatch
-):
-    ctx = make_ctx(home, harnesses=("claude",))
-    install.run_install(ctx, links)
-
-    acquired, _ = uninstall_state.acquire_uninstall_lock(
-        ctx.state_dir, pid=os.getpid(), start_time_fn=uninstall_state.process_start_time
-    )
-    assert acquired is True
-    try:
-        code = install.do_uninstall(make_ctx(home, yes=True))
-        assert code == 2
-    finally:
-        uninstall_state.release_uninstall_lock(ctx.state_dir, pid=os.getpid())
-
-
 # ── package transaction recording (step 2 live wiring) ─────────────────────
-
-
-def test_install_linux_packages_one_by_one_records_transactions(home, monkeypatch):
-    ctx = make_ctx(home)
-    ctx.uninstall_baseline = uninstall_state.Baseline()
-    live_versions: dict[str, str] = {}
-
-    def run(cmd, **kwargs):
-        if cmd[0] == "dpkg-query":
-            output = "".join(f"{n}\t{v}\n" for n, v in live_versions.items())
-            return install.CommandResult(True, output)
-        if cmd[:3] == ["sudo", "apt-get", "install"]:
-            live_versions[cmd[-1]] = "1.0-1"
-            return install.CommandResult(True)
-        raise AssertionError(f"unexpected command: {cmd!r}")
-
-    monkeypatch.setattr(install, "run_command", run)
-    install._install_linux_packages_one_by_one(ctx, "apt", epoch={})
-
-    txns = ctx.uninstall_baseline.transactions
-    assert len(txns) == len(install.LINUX_PACKAGES)
-    first = txns[0]
-    assert first["manager"] == "apt"
-    assert first["requested"] == [install.LINUX_PACKAGES[0]]
-    assert first["after"][install.LINUX_PACKAGES[0]] == "1.0-1"
-    assert first["comparand_source"] == "epoch"
-    # Every recorded package actually landed in the manifest too.
-    assert kinds(ctx, "package-installed") == [
-        {"kind": "package-installed", "name": pkg} for pkg in install.LINUX_PACKAGES
-    ]
-
-
-def test_install_linux_packages_one_by_one_chains_snapshots_across_packages(
-    home, monkeypatch
-):
-    """Each package's "after" snapshot must be reused as the next package's
-    "before" instead of a fresh dpkg-query probe -- one probe per package
-    installed, not two."""
-    ctx = make_ctx(home)
-    ctx.uninstall_baseline = uninstall_state.Baseline()
-    live_versions: dict[str, str] = {}
-    probe_calls = 0
-
-    def run(cmd, **kwargs):
-        nonlocal probe_calls
-        if cmd[0] == "dpkg-query":
-            probe_calls += 1
-            output = "".join(f"{n}\t{v}\n" for n, v in live_versions.items())
-            return install.CommandResult(True, output)
-        if cmd[:3] == ["sudo", "apt-get", "install"]:
-            live_versions[cmd[-1]] = "1.0-1"
-            return install.CommandResult(True)
-        raise AssertionError(f"unexpected command: {cmd!r}")
-
-    monkeypatch.setattr(install, "run_command", run)
-    install._install_linux_packages_one_by_one(ctx, "apt", epoch={})
-
-    assert probe_calls == len(install.LINUX_PACKAGES)
-
-
-def test_install_linux_packages_dry_run_records_no_transactions(home, monkeypatch):
-    ctx = make_ctx(home, dry_run=True)
-    ctx.uninstall_baseline = uninstall_state.Baseline()
-
-    def run(cmd, **kwargs):
-        raise AssertionError("dry-run must never shell out")
-
-    monkeypatch.setattr(install, "run_command", run)
-    install._install_linux_packages_one_by_one(ctx, "apt", epoch={})
-
-    assert ctx.uninstall_baseline.transactions == []
-
-
-def test_install_linux_packages_no_uninstall_baseline_skips_probes(home, monkeypatch):
-    """When not tracking (e.g. macOS, or dry-run upstream), no probe calls happen."""
-    ctx = make_ctx(home)
-    assert ctx.uninstall_baseline is None
-
-    def run(cmd, **kwargs):
-        if cmd[0] == "dpkg-query":
-            return install.CommandResult(True, "")
-        if cmd[:3] == ["sudo", "apt-get", "install"]:
-            return install.CommandResult(True)
-        raise AssertionError(f"unexpected probe call when not tracking: {cmd!r}")
-
-    monkeypatch.setattr(install, "run_command", run)
-    install._install_linux_packages_one_by_one(ctx, "apt", epoch=None)
-
-
-def test_install_ruff_uv_tool_records_transaction(home, monkeypatch):
-    ctx = make_ctx(home)
-    ctx.uninstall_baseline = uninstall_state.Baseline()
-    live: dict[str, str] = {}
-
-    def run(cmd, **kwargs):
-        if cmd == ["uv", "tool", "list"]:
-            output = "".join(f"{n} v{v}\n" for n, v in live.items())
-            return install.CommandResult(True, output)
-        if cmd == ["uv", "tool", "install", "ruff"]:
-            live["ruff"] = "0.5.0"
-            return install.CommandResult(True)
-        raise AssertionError(f"unexpected command: {cmd!r}")
-
-    monkeypatch.setattr(install, "have", lambda name: name == "uv")
-    monkeypatch.setattr(install, "run_command", run)
-    install._install_ruff_uv_tool(ctx)
-
-    txns = ctx.uninstall_baseline.transactions
-    assert len(txns) == 1
-    assert txns[0]["manager"] == "uv-tool"
-    assert txns[0]["requested"] == ["ruff"]
-    assert txns[0]["after"]["ruff"] == "0.5.0"
-    assert kinds(ctx, "package-installed") == [
-        {"kind": "package-installed", "name": "ruff"}
-    ]
 
 
 def test_install_linux_packages_skips_already_installed(home, monkeypatch):
     ctx = make_ctx(home)
-    ctx.uninstall_baseline = uninstall_state.Baseline()
     # Assume tmux and ripgrep are already installed
     live_versions = {"tmux": "3.3a", "ripgrep": "14.1.0"}
     installed_cmds: list[list[str]] = []
@@ -3425,19 +1575,13 @@ def test_install_linux_packages_skips_already_installed(home, monkeypatch):
         raise AssertionError(f"unexpected command: {cmd!r}")
 
     monkeypatch.setattr(install, "run_command", run)
-    install._install_linux_packages_one_by_one(ctx, "apt", epoch=None)
+    install._install_linux_packages_one_by_one(ctx, "apt")
 
     # tmux and ripgrep should NOT have been installed via apt-get
     installed_pkgs = [cmd[-1] for cmd in installed_cmds]
     assert "tmux" not in installed_pkgs
     assert "ripgrep" not in installed_pkgs
     assert len(installed_pkgs) == len(install.LINUX_PACKAGES) - 2
-
-    # Manifest and transactions should only record the newly installed packages
-    txns = ctx.uninstall_baseline.transactions
-    assert len(txns) == len(install.LINUX_PACKAGES) - 2
-    assert not any(t["requested"] == ["tmux"] for t in txns)
-    assert not any(t["requested"] == ["ripgrep"] for t in txns)
 
 
 def test_install_mac_packages_skips_already_installed(home, monkeypatch):
@@ -3530,7 +1674,6 @@ def test_install_mac_packages_skips_completely_when_all_installed(home, monkeypa
 
 def test_install_ruff_uv_tool_skips_when_already_installed(home, monkeypatch):
     ctx = make_ctx(home)
-    ctx.uninstall_baseline = uninstall_state.Baseline()
     calls: list[list[str]] = []
 
     def run(cmd, **kwargs):
@@ -3544,8 +1687,6 @@ def test_install_ruff_uv_tool_skips_when_already_installed(home, monkeypatch):
     install._install_ruff_uv_tool(ctx)
 
     assert calls == [["uv", "tool", "list"]]
-    assert ctx.uninstall_baseline.transactions == []
-    assert kinds(ctx, "package-installed") == []
 
 
 def test_install_nerd_font_skips_when_fc_list_detects_font(home, monkeypatch):
@@ -3565,315 +1706,11 @@ def test_install_nerd_font_skips_when_fc_list_detects_font(home, monkeypatch):
     install._install_nerd_font(ctx)
 
     assert calls == [["fc-list", ":", "family"]]
-    assert kinds(ctx, "package-installed") == []
     font_dir = home / ".local" / "share" / "fonts" / "JetBrainsMonoNerdFont"
     assert not font_dir.exists()
 
 
 # ── package removal execution ───────────────────────────────────────────────
-
-
-def _package_baseline(*transactions):
-    baseline = uninstall_state.Baseline()
-    for kwargs in transactions:
-        uninstall_state.record_transaction(baseline, **kwargs)
-    return baseline
-
-
-def test_execute_package_phase_removes_freshly_installed_package(home, monkeypatch):
-    baseline = _package_baseline(
-        {
-            "manager": "apt",
-            "requested": ["eza"],
-            "before": {},
-            "after": {"eza": "0.18.0-1"},
-            "captured_at": "t1",
-            "epoch": {},
-        }
-    )
-    ledger = uninstall_state.UninstallLedger(uninstall_state.uninstall_ledger_path(home / "state"))
-    removed = []
-
-    def run(cmd, **kwargs):
-        if cmd[0] == "dpkg-query":
-            return install.CommandResult(True, "eza\t0.18.0-1\n")
-        if cmd == ["sudo", "apt-get", "remove", "-y", "eza"]:
-            removed.append("eza")
-            return install.CommandResult(True)
-        raise AssertionError(f"unexpected command: {cmd!r}")
-
-    monkeypatch.setattr(install, "run_command", run)
-    result = install.execute_package_phase(make_ctx(home), baseline, ledger)
-
-    assert result is True
-    assert removed == ["eza"]
-    assert ledger.completed_keys() == {"package:apt/eza"}
-
-
-def test_execute_package_phase_never_touches_already_absent_package(home, monkeypatch):
-    """Already-absent (preserved) packages aren't ledger-tracked at all — nothing
-    to retry, since preflight already showed nothing needed doing."""
-    baseline = _package_baseline(
-        {
-            "manager": "apt",
-            "requested": ["eza"],
-            "before": {},
-            "after": {"eza": "0.18.0-1"},
-            "captured_at": "t1",
-            "epoch": {},
-        }
-    )
-    ledger = uninstall_state.UninstallLedger(uninstall_state.uninstall_ledger_path(home / "state"))
-
-    def run(cmd, **kwargs):
-        if cmd[0] == "dpkg-query":
-            return install.CommandResult(True, "")  # eza already removed by the user
-        raise AssertionError(f"unexpected command: {cmd!r} — nothing to remove")
-
-    monkeypatch.setattr(install, "run_command", run)
-    install.execute_package_phase(make_ctx(home), baseline, ledger)
-    assert ledger.entries() == []
-
-
-def test_execute_package_phase_removes_introduced_dependency_when_probe_empty(
-    home, monkeypatch
-):
-    baseline = _package_baseline(
-        {
-            "manager": "apt",
-            "requested": ["eza"],
-            "before": {},
-            "after": {"eza": "0.18.0-1", "libgit2": "1.7-1"},
-            "captured_at": "t1",
-            "epoch": {},
-        }
-    )
-    ledger = uninstall_state.UninstallLedger(uninstall_state.uninstall_ledger_path(home / "state"))
-    calls = []
-
-    def run(cmd, **kwargs):
-        calls.append(cmd)
-        if cmd[0] == "dpkg-query":
-            return install.CommandResult(True, "eza\t0.18.0-1\nlibgit2\t1.7-1\n")
-        if cmd[:3] == ["apt-cache", "rdepends", "--installed"]:
-            return install.CommandResult(True, "")  # nothing depends on it
-        if cmd[0] == "sudo":
-            return install.CommandResult(True)
-        raise AssertionError(f"unexpected command: {cmd!r}")
-
-    monkeypatch.setattr(install, "run_command", run)
-    install.execute_package_phase(make_ctx(home), baseline, ledger)
-
-    assert uninstall_state.package_key("apt", "libgit2") in ledger.completed_keys()
-    libgit2_entry = next(
-        e for e in ledger.entries() if e["key"] == "package:apt/libgit2"
-    )
-    assert libgit2_entry["outcome"] == "ok"
-    assert ["apt-cache", "rdepends", "--installed", "libgit2"] in calls
-
-
-def test_execute_package_phase_blocks_introduced_dependency_when_still_needed(
-    home, monkeypatch
-):
-    baseline = _package_baseline(
-        {
-            "manager": "apt",
-            "requested": ["eza"],
-            "before": {},
-            "after": {"eza": "0.18.0-1", "libgit2": "1.7-1"},
-            "captured_at": "t1",
-            "epoch": {},
-        }
-    )
-    ledger = uninstall_state.UninstallLedger(uninstall_state.uninstall_ledger_path(home / "state"))
-
-    def run(cmd, **kwargs):
-        if cmd[0] == "dpkg-query":
-            return install.CommandResult(True, "eza\t0.18.0-1\nlibgit2\t1.7-1\n")
-        if cmd[:3] == ["apt-cache", "rdepends", "--installed"]:
-            return install.CommandResult(True, "Reverse Depends:\n  other-pkg")
-        if cmd == ["sudo", "apt-get", "remove", "-y", "eza"]:
-            return install.CommandResult(True)
-        raise AssertionError(f"unexpected command: {cmd!r}")
-
-    monkeypatch.setattr(install, "run_command", run)
-    install.execute_package_phase(make_ctx(home), baseline, ledger)
-
-    libgit2_entry = next(
-        e for e in ledger.entries() if e["key"] == "package:apt/libgit2"
-    )
-    assert libgit2_entry["outcome"].startswith("unresolved")
-
-
-def test_execute_package_phase_blocks_dependency_removal_on_failed_probe(
-    home, monkeypatch
-):
-    baseline = _package_baseline(
-        {
-            "manager": "apt",
-            "requested": ["eza"],
-            "before": {},
-            "after": {"eza": "0.18.0-1", "libgit2": "1.7-1"},
-            "captured_at": "t1",
-            "epoch": {},
-        }
-    )
-    ledger = uninstall_state.UninstallLedger(uninstall_state.uninstall_ledger_path(home / "state"))
-
-    def run(cmd, **kwargs):
-        if cmd[0] == "dpkg-query":
-            return install.CommandResult(True, "eza\t0.18.0-1\nlibgit2\t1.7-1\n")
-        if cmd[:3] == ["apt-cache", "rdepends", "--installed"]:
-            return install.CommandResult(False, "")  # probe unavailable/failed
-        if cmd == ["sudo", "apt-get", "remove", "-y", "eza"]:
-            return install.CommandResult(True)
-        raise AssertionError(f"unexpected command: {cmd!r}")
-
-    monkeypatch.setattr(install, "run_command", run)
-    install.execute_package_phase(make_ctx(home), baseline, ledger)
-
-    libgit2_entry = next(
-        e for e in ledger.entries() if e["key"] == "package:apt/libgit2"
-    )
-    assert libgit2_entry["outcome"].startswith("unresolved")
-
-
-def test_execute_package_phase_downgrades_an_upgraded_package(home, monkeypatch):
-    baseline = _package_baseline(
-        {
-            "manager": "apt",
-            "requested": ["neovim"],
-            "before": {"neovim": "0.9.0-1"},
-            "after": {"neovim": "0.10.0-1"},
-            "captured_at": "t1",
-            "epoch": {"neovim": "0.9.0-1"},
-        }
-    )
-    ledger = uninstall_state.UninstallLedger(uninstall_state.uninstall_ledger_path(home / "state"))
-    live = {"neovim": "0.10.0-1"}
-
-    def run(cmd, **kwargs):
-        if cmd[0] == "dpkg-query":
-            return install.CommandResult(True, f"neovim\t{live['neovim']}\n")
-        if cmd[:4] == ["sudo", "apt-get", "install", "-y"]:
-            live["neovim"] = "0.9.0-1"
-            return install.CommandResult(True)
-        raise AssertionError(f"unexpected command: {cmd!r}")
-
-    monkeypatch.setattr(install, "run_command", run)
-    result = install.execute_package_phase(make_ctx(home), baseline, ledger)
-
-    assert result is True
-    entry = next(e for e in ledger.entries() if e["key"] == "package:apt/neovim")
-    assert entry["outcome"] == "ok"
-    assert entry["action"] == "downgrade"
-
-
-def test_execute_package_phase_halts_on_changed_state_then_failed_downgrade(
-    home, monkeypatch
-):
-    """tmux (t1, earlier) precedes neovim (t2, later); reverse order means
-    neovim is processed *first* and its halt must stop tmux from ever
-    being reached."""
-    baseline = _package_baseline(
-        {
-            "manager": "apt",
-            "requested": ["tmux"],
-            "before": {},
-            "after": {"tmux": "3.4-1"},
-            "captured_at": "t1",
-            "epoch": {},
-        },
-        {
-            "manager": "apt",
-            "requested": ["neovim"],
-            "before": {"neovim": "0.9.0-1"},
-            "after": {"neovim": "0.10.0-1"},
-            "captured_at": "t2",
-        },
-    )
-    ledger = uninstall_state.UninstallLedger(uninstall_state.uninstall_ledger_path(home / "state"))
-    live = {"neovim": "0.10.0-1", "tmux": "3.4-1"}
-
-    def run(cmd, **kwargs):
-        if cmd[0] == "dpkg-query":
-            output = "".join(f"{n}\t{v}\n" for n, v in live.items())
-            return install.CommandResult(True, output)
-        if cmd[:4] == ["sudo", "apt-get", "install", "-y"]:
-            # The downgrade command "partially" changes live state, then fails.
-            live["neovim"] = "0.9.5-1"
-            return install.CommandResult(False)
-        raise AssertionError(
-            f"unexpected command: {cmd!r} — tmux should never be reached"
-        )
-
-    monkeypatch.setattr(install, "run_command", run)
-    result = install.execute_package_phase(make_ctx(home), baseline, ledger)
-
-    assert result is False  # halted -> caller must skip the runtime phase too
-    entry = next(e for e in ledger.entries() if e["key"] == "package:apt/neovim")
-    assert entry["outcome"] == "halt: changed-state-then-failed downgrade"
-    # tmux (the earlier transaction, processed after neovim in reverse
-    # order) was never reached because the phase halted first.
-    assert not any(e["key"] == "package:apt/tmux" for e in ledger.entries())
-
-
-def test_execute_package_phase_skips_already_ledger_completed(home, monkeypatch):
-    baseline = _package_baseline(
-        {
-            "manager": "apt",
-            "requested": ["eza"],
-            "before": {},
-            "after": {"eza": "0.18.0-1"},
-            "captured_at": "t1",
-            "epoch": {},
-        }
-    )
-    ledger = uninstall_state.UninstallLedger(uninstall_state.uninstall_ledger_path(home / "state"))
-    ledger.record("package:apt/eza", "remove", "ok")
-
-    def run(cmd, **kwargs):
-        raise AssertionError("a ledger-complete package must never be re-probed")
-
-    monkeypatch.setattr(install, "run_command", run)
-    install.execute_package_phase(make_ctx(home), baseline, ledger)
-
-
-def test_execute_uninstall_skips_runtime_phase_after_package_halt(home, monkeypatch):
-    baseline = _package_baseline(
-        {
-            "manager": "apt",
-            "requested": ["neovim"],
-            "before": {"neovim": "0.9.0-1"},
-            "after": {"neovim": "0.10.0-1"},
-            "captured_at": "t1",
-            "epoch": {"neovim": "0.9.0-1"},
-        }
-    )
-    ctx = make_ctx(home)
-    runtime_key = uninstall_state.runtime_key(ctx.home / ".nvm")
-    report = {
-        runtime_key: uninstall_state.Classification(
-            uninstall_state.BUCKET_OWNED, uninstall_state.ACTION_REMOVE, "absent at baseline, now present"
-        )
-    }
-
-    live = {"neovim": "0.10.0-1"}
-
-    def run(cmd, **kwargs):
-        if cmd[0] == "dpkg-query":
-            return install.CommandResult(True, f"neovim\t{live['neovim']}\n")
-        if cmd[:4] == ["sudo", "apt-get", "install", "-y"]:
-            live["neovim"] = "0.9.5-1"  # partially changed, then fails
-            return install.CommandResult(False)
-        raise AssertionError(
-            f"unexpected command: {cmd!r} — runtime phase must be skipped"
-        )
-
-    monkeypatch.setattr(install, "run_command", run)
-    ledger = install.execute_uninstall(ctx, baseline, report)
-
-    assert runtime_key not in ledger.completed_keys()
 
 
 # ── service/linger execution, end to end through do_uninstall ─────────────────
@@ -3957,172 +1794,6 @@ def _watchcommit_run_command(live, *, other_enabled_units=""):
         raise AssertionError(f"unexpected command: {cmd!r}")
 
     return run
-
-
-def test_uninstall_disables_both_managed_services_and_restores_linger(
-    home, links, monkeypatch, capsys
-):
-    for name in (
-        "install_mac_packages",
-        "install_linux_packages",
-        "load_watchcommit_agent",
-        "import_rectangle_prefs",
-        "set_caps_lock_to_escape",
-        "install_vim_plug",
-        "bootstrap_neovim",
-        "capture_git_hooks_path_baseline",
-        "install_global_git_hooks_path",
-    ):
-        monkeypatch.setattr(install, name, lambda *a, **k: None)
-
-    live = _fresh_managed_services_live()
-    monkeypatch.setattr(install, "run_command", _watchcommit_run_command(live))
-    monkeypatch.setattr(install, "have", lambda name: name in ("systemctl", "loginctl"))
-    monkeypatch.setattr(install, "_current_user", lambda: "testuser")
-
-    ctx = make_ctx(home, harnesses=("claude",))
-    install.run_install(ctx, links)
-    assert all(unit["enabled"] and unit["active"] for unit in live["units"].values())
-    assert live["linger"] is True
-
-    calls: list[list[str]] = []
-    real_run = install.run_command
-
-    def counting_run(cmd, **kwargs):
-        calls.append(list(cmd))
-        return real_run(cmd, **kwargs)
-
-    monkeypatch.setattr(install, "run_command", counting_run)
-    code = install.do_uninstall(make_ctx(home, yes=True))
-
-    assert code == 0
-    assert all(
-        not unit["enabled"] and not unit["active"] for unit in live["units"].values()
-    )
-    assert live["linger"] is False
-    assert calls.count(["loginctl", "disable-linger", "testuser"]) == 1
-
-    ledger = uninstall_state.UninstallLedger(uninstall_state.uninstall_ledger_path(ctx.state_dir))
-    assert not any(
-        str(e.get("outcome", "")).startswith("unresolved") for e in ledger.entries()
-    )
-
-
-def test_uninstall_preserves_linger_when_other_units_depend_on_it(
-    home, links, monkeypatch, capsys
-):
-    for name in (
-        "install_mac_packages",
-        "install_linux_packages",
-        "load_watchcommit_agent",
-        "import_rectangle_prefs",
-        "set_caps_lock_to_escape",
-        "install_vim_plug",
-        "bootstrap_neovim",
-        "capture_git_hooks_path_baseline",
-        "install_global_git_hooks_path",
-    ):
-        monkeypatch.setattr(install, name, lambda *a, **k: None)
-
-    live = _fresh_managed_services_live()
-    run = _watchcommit_run_command(
-        live, other_enabled_units="some-other-timer.timer enabled\n"
-    )
-    monkeypatch.setattr(install, "run_command", run)
-    monkeypatch.setattr(install, "have", lambda name: name in ("systemctl", "loginctl"))
-    monkeypatch.setattr(install, "_current_user", lambda: "testuser")
-
-    ctx = make_ctx(home, harnesses=("claude",))
-    install.run_install(ctx, links)
-
-    code = install.do_uninstall(make_ctx(home, yes=True))
-
-    # Both units are still fully uninstalled (linger is a separate, decoupled
-    # concern — see install-multi-service-depart-adopt-spec.md's Design
-    # decision): the "other unit depends on linger" case is advisory-only
-    # now, not a ledger-tainting failure, so uninstall still reports success.
-    assert code == 0
-    assert all(
-        not unit["enabled"] and not unit["active"] for unit in live["units"].values()
-    )
-    assert live["linger"] is True  # linger correctly preserved
-
-    ledger = uninstall_state.UninstallLedger(uninstall_state.uninstall_ledger_path(ctx.state_dir))
-    assert not any(
-        str(e.get("outcome", "")).startswith("unresolved") for e in ledger.entries()
-    )
-
-
-def test_reconcile_linger_self_heals_on_a_later_uninstall_after_a_transient_failure(
-    home, links, monkeypatch, capsys
-):
-    """A failed loginctl disable-linger on one --uninstall run must not
-    permanently strand linger enabled: _reconcile_linger recomputes its
-    eligibility from live state on every call, not from what this run's
-    per-service loop did, so a later --uninstall run with nothing new to
-    disable (both units' ledger keys already complete) still retries and
-    succeeds once the underlying problem clears.
-
-    A uninstall with *nothing else* left unresolved finalizes and deletes
-    the baseline/ledger entirely (do_uninstall's _finalize_uninstall_state) —
-    correct behavior, not a bug — which would leave no state for a second
-    --uninstall call to retry against at all. This test pre-seeds one
-    unrelated, permanently-unresolved ledger entry (standing in for any
-    real unresolved item — a font-tree conflict, a guarded VS Code file,
-    etc.) purely to keep the baseline alive across two --uninstall
-    invocations, so the *services'* own self-healing retry behavior can
-    actually be observed independent of that unrelated item's fate.
-    """
-    for name in (
-        "install_mac_packages",
-        "install_linux_packages",
-        "load_watchcommit_agent",
-        "import_rectangle_prefs",
-        "set_caps_lock_to_escape",
-        "install_vim_plug",
-        "bootstrap_neovim",
-        "capture_git_hooks_path_baseline",
-        "install_global_git_hooks_path",
-    ):
-        monkeypatch.setattr(install, name, lambda *a, **k: None)
-
-    live = _fresh_managed_services_live()
-    base_run = _watchcommit_run_command(live)
-    disable_linger_calls = {"count": 0}
-
-    def flaky_run(cmd, **kwargs):
-        if cmd == ["loginctl", "disable-linger", "testuser"]:
-            disable_linger_calls["count"] += 1
-            if disable_linger_calls["count"] == 1:
-                return install.CommandResult(False)  # transient failure, once
-        return base_run(cmd, **kwargs)
-
-    monkeypatch.setattr(install, "run_command", flaky_run)
-    monkeypatch.setattr(install, "have", lambda name: name in ("systemctl", "loginctl"))
-    monkeypatch.setattr(install, "_current_user", lambda: "testuser")
-
-    ctx = make_ctx(home, harnesses=("claude",))
-    install.run_install(ctx, links)
-
-    ledger = uninstall_state.UninstallLedger(uninstall_state.uninstall_ledger_path(ctx.state_dir))
-    ledger.record("contrived:unrelated", "noop", "unresolved: kept alive for this test")
-
-    first_code = install.do_uninstall(make_ctx(home, yes=True))
-    assert first_code == 1  # the contrived unrelated item keeps this incomplete
-    assert all(
-        not unit["enabled"] and not unit["active"] for unit in live["units"].values()
-    )
-    assert live["linger"] is True  # disable-linger failed — still on
-    assert not any(
-        str(e.get("outcome", "")).startswith("unresolved")
-        for e in ledger.entries()
-        if e.get("key") != "contrived:unrelated"
-    )  # both services still recorded "ok" despite the linger failure
-
-    second_code = install.do_uninstall(make_ctx(home, yes=True))
-    assert second_code == 1  # the contrived item is permanently stuck, by design
-    assert live["linger"] is False  # but linger self-healed: retried and succeeded
-    assert disable_linger_calls["count"] == 2
 
 
 # ── --check-links: read-only links.toml audit ──────────────────────────────
@@ -4238,7 +1909,7 @@ def test_check_links_detects_orphaned_link(home, fake_repo, capsys):
     ctx = check_links_ctx(home, fake_repo)
     orphan = home / ".oldrc"
     orphan.symlink_to(fake_repo / "zsh" / ".zshrc")
-    ctx.manifest.record_symlink(orphan, fake_repo / "zsh" / ".zshrc")
+    ctx.links_record.record_symlink(orphan, fake_repo / "zsh" / ".zshrc")
     capsys.readouterr()
 
     code = install.do_check_links(ctx)
@@ -4253,7 +1924,7 @@ def test_check_links_detects_orphaned_link(home, fake_repo, capsys):
 def test_check_links_ignores_orphan_already_removed(home, fake_repo, capsys):
     """A recorded dest that a past rollback already deleted is not a finding."""
     ctx = check_links_ctx(home, fake_repo)
-    ctx.manifest.record_symlink(home / ".oldrc", fake_repo / "zsh" / ".zshrc")
+    ctx.links_record.record_symlink(home / ".oldrc", fake_repo / "zsh" / ".zshrc")
     capsys.readouterr()
 
     assert install.do_check_links(ctx) == 0
@@ -4265,7 +1936,7 @@ def test_check_links_ignores_gated_off_entry_as_orphan(home, fake_repo, capsys):
     karabiner = home / ".config" / "karabiner" / "karabiner.json"
     karabiner.parent.mkdir(parents=True)
     karabiner.symlink_to(fake_repo / "karabiner" / "karabiner.json")
-    ctx.manifest.record_symlink(karabiner, fake_repo / "karabiner" / "karabiner.json")
+    ctx.links_record.record_symlink(karabiner, fake_repo / "karabiner" / "karabiner.json")
     capsys.readouterr()
 
     assert install.do_check_links(ctx) == 0
@@ -4409,7 +2080,7 @@ def test_check_links_reports_several_buckets_at_once(home, fake_repo, capsys):
     (fake_repo / "zsh" / ".zshrc").unlink()
     orphan = home / ".oldrc"
     orphan.symlink_to(fake_repo / "claude" / "CLAUDE.md")
-    ctx.manifest.record_symlink(orphan, fake_repo / "claude" / "CLAUDE.md")
+    ctx.links_record.record_symlink(orphan, fake_repo / "claude" / "CLAUDE.md")
     capsys.readouterr()
 
     code = install.do_check_links(ctx)
@@ -4434,7 +2105,7 @@ def test_check_links_changes_nothing_on_disk(home, fake_repo, capsys):
     (home / ".copilot" / "instructions.md").write_text("hand-written\n")
     orphan = home / ".oldrc"
     orphan.symlink_to(fake_repo / "claude" / "CLAUDE.md")
-    ctx.manifest.record_symlink(orphan, fake_repo / "claude" / "CLAUDE.md")
+    ctx.links_record.record_symlink(orphan, fake_repo / "claude" / "CLAUDE.md")
 
     before_home = snapshot_tree(home)
     before_repo = snapshot_tree(fake_repo)
@@ -4494,8 +2165,6 @@ def test_check_links_accepts_report_uninstalled():
 @pytest.mark.parametrize(
     "argv",
     [
-        ["--check-links", "--rollback"],
-        ["--check-links", "--wipe"],
         ["--check-links", "--force"],
         ["--check-links", "--reseed"],
         ["--check-links", "--no-nvim-pin"],
@@ -4506,13 +2175,6 @@ def test_check_links_rejects_mutating_flags(argv, capsys):
     code, err = parse_error(argv, capsys)
     assert code == 2
     assert "--check-links must be used alone, apart from --harness and --profile" in err
-
-
-def test_uninstall_takes_precedence_over_check_links(capsys):
-    """--uninstall --check-links names the --uninstall conflict, matching --rollback."""
-    code, err = parse_error(["--uninstall", "--check-links"], capsys)
-    assert code == 2
-    assert "--uninstall must be used alone" in err
 
 
 def test_usage_documents_check_links(capsys):
@@ -4802,16 +2464,30 @@ def test_check_links_skips_manifest_recorded_backup(home, managed_repo, capsys):
     assert "unmanaged (" not in capsys.readouterr().out
 
 
-def test_check_links_reports_unrecorded_bak_in_declared_dir(home, managed_repo, capsys):
-    """A .bak the manifest never recorded is a stray, not rollback payload."""
+def test_check_links_accepts_bak_beside_a_managed_link(home, managed_repo, capsys):
+    """``<dest>.bak`` is the original the installer moved aside, not a stray."""
     ctx = check_links_ctx(home, managed_repo, harnesses=("claude",))
     wire_check_links(ctx, ("scripts/one.py", "~/.claude/scripts/one.py"))
-    (home / ".claude/scripts/one.py.bak").write_text("hand-made\n")
+    (home / ".claude/scripts/one.py.bak").write_text("moved-aside original\n")
+    capsys.readouterr()
+
+    assert install.do_check_links(ctx) == 0
+
+    assert "one.py.bak" not in capsys.readouterr().out
+
+
+def test_check_links_reports_bak_with_no_managed_counterpart(
+    home, managed_repo, capsys
+):
+    """A ``.bak`` whose name matches no managed destination is still foreign."""
+    ctx = check_links_ctx(home, managed_repo, harnesses=("claude",))
+    wire_check_links(ctx, ("scripts/one.py", "~/.claude/scripts/one.py"))
+    (home / ".claude/scripts/stray.py.bak").write_text("hand-made\n")
     capsys.readouterr()
 
     assert install.do_check_links(ctx) == 1
 
-    assert "one.py.bak" in capsys.readouterr().out
+    assert "stray.py.bak" in capsys.readouterr().out
 
 
 def test_check_links_absent_declared_dir_is_silent(home, managed_repo, capsys):
@@ -5082,7 +2758,8 @@ def test_check_links_worktree_note_does_not_mask_real_findings(
     wire_check_links(wiring, ("zsh/.zshrc", "~/.zshrc"))
     orphan = home / ".oldrc"
     orphan.symlink_to(fake_repo / "zsh" / ".zshrc")
-    wiring.manifest.record_symlink(orphan, fake_repo / "zsh" / ".zshrc")
+    wiring.links_record.record_symlink(orphan, fake_repo / "zsh" / ".zshrc")
+    wiring.links_record.save()
     capsys.readouterr()
 
     code = install.do_check_links(check_links_ctx(home, other_checkout))
@@ -5183,7 +2860,7 @@ def test_dir_true_row_personal_profile_skips_entirely(home, dir_repo, offline_in
     install.run_install(ctx, [dir_true_spec()])
 
     assert not (home / ".claude" / "commands").exists()
-    assert history(ctx) == [] or kinds(ctx, "symlink-created") == []
+    assert created(ctx) == []
 
 
 def test_dir_true_row_creates_symlink_per_file_including_nested(
@@ -5202,7 +2879,7 @@ def test_dir_true_row_creates_symlink_per_file_including_nested(
     assert (dest_root / "sub" / "bar.md").resolve() == (
         root / "sub" / "bar.md"
     ).resolve()
-    assert len(kinds(ctx, "symlink-created")) == 2
+    assert len(created(ctx)) == 2
 
 
 def test_dir_true_row_missing_source_dir_no_error_zero_links(
@@ -5216,7 +2893,7 @@ def test_dir_true_row_missing_source_dir_no_error_zero_links(
     install.run_install(ctx, [dir_true_spec()])
 
     assert not (home / ".claude" / "commands").exists()
-    assert kinds(ctx, "symlink-created") == []
+    assert created(ctx) == []
 
 
 def test_dir_true_row_rerun_no_duplicate_manifest_entries(
@@ -5228,7 +2905,7 @@ def test_dir_true_row_rerun_no_duplicate_manifest_entries(
     install.run_install(ctx, [dir_true_spec()])
     install.run_install(ctx, [dir_true_spec()])
 
-    assert len(kinds(ctx, "symlink-created")) == 1
+    assert len(created(ctx)) == 1
 
 
 def test_dir_true_row_filters_hidden_and_junk_files(home, dir_repo, offline_install):
@@ -5252,7 +2929,7 @@ def test_dir_true_row_full_subdirectory_deletion_cleans_up_all_symlinks(
     (root / "bar.md").write_text("bar\n")
     ctx = dir_repo_ctx(home, dir_repo)
     install.run_install(ctx, [dir_true_spec()])
-    assert len(kinds(ctx, "symlink-created")) == 2
+    assert len(created(ctx)) == 2
 
     import shutil as _shutil
 
@@ -5266,7 +2943,7 @@ def test_dir_true_row_full_subdirectory_deletion_cleans_up_all_symlinks(
     assert not (dest_root / "foo.md").exists()
     assert not (dest_root / "bar.md").exists()
     assert not dest_root.exists(), "now-empty parent directory should be pruned"
-    assert kinds(ctx, "symlink-created") == []
+    assert created(ctx) == []
     assert out.count("removed orphaned symlink") == 2
 
 
@@ -5286,7 +2963,7 @@ def test_plain_install_auto_removes_orphaned_symlink_and_prints_it(
 
     out = capsys.readouterr().out
     assert not dest.exists()
-    assert kinds(ctx, "symlink-created") == []
+    assert created(ctx) == []
     assert "removed orphaned symlink" in out
     assert ctx.display(dest) in out
 
@@ -5313,8 +2990,8 @@ def test_auto_cleanup_leaves_broken_source_entries_alone(
     broken_dest = home / ".claude" / "other.md"
     assert not orphan_dest.exists(), "orphaned entry should have been cleaned up"
     assert broken_dest.is_symlink(), "still-known (broken-source) entry must survive"
-    assert kinds(ctx, "symlink-created") == [
-        e for e in kinds(ctx, "symlink-created") if e["dest"] == str(broken_dest)
+    assert created(ctx) == [
+        e for e in created(ctx) if e["dest"] == str(broken_dest)
     ]
 
 
@@ -5364,7 +3041,7 @@ def test_auto_cleanup_never_deletes_installer_managed_shims(home, offline_instal
         target = home / f".target-{shim.name}"
         target.write_text("binary\n")
         shim.symlink_to(target)
-        ctx.manifest.record_symlink(shim, target)
+        ctx.links_record.record_symlink(shim, target)
 
     orphans = install._find_orphaned_links(ctx, [])
     assert orphans == [], (
@@ -5409,7 +3086,7 @@ def test_auto_cleanup_survives_a_different_harness_selected(
     install.run_install(other_harness_ctx, specs)
 
     assert dest.is_symlink(), "a claude-only row must survive an opencode-only run"
-    assert len(kinds(ctx, "symlink-created")) == 1
+    assert len(created(ctx)) == 1
 
 
 def test_auto_cleanup_dry_run_previews_and_changes_nothing(
@@ -5430,25 +3107,7 @@ def test_auto_cleanup_dry_run_previews_and_changes_nothing(
     assert "[dry-run]" in out
     assert "would remove orphaned symlink" in out
     assert dest.is_symlink(), "dry-run must not actually remove the orphan"
-    assert len(kinds(ctx, "symlink-created")) == 1
-
-
-def test_rollback_reverts_dir_true_expanded_symlinks_individually(
-    home, dir_repo, offline_install
-):
-    root = dir_repo / "local" / "claude" / "commands"
-    (root / "foo.md").write_text("foo\n")
-    (root / "bar.md").write_text("bar\n")
-    ctx = dir_repo_ctx(home, dir_repo)
-    install.run_install(ctx, [dir_true_spec()])
-    dest_root = home / ".claude" / "commands"
-    assert (dest_root / "foo.md").is_symlink()
-    assert (dest_root / "bar.md").is_symlink()
-
-    install.do_rollback(ctx)
-
-    assert not (dest_root / "foo.md").exists()
-    assert not (dest_root / "bar.md").exists()
+    assert len(created(ctx)) == 1
 
 
 def test_collision_normal_row_and_dir_true_row_same_dest_aborts(
@@ -5472,7 +3131,7 @@ def test_collision_normal_row_and_dir_true_row_same_dest_aborts(
     assert "normal-shared.md" in out
     assert "local/claude/commands/shared.md" in out
     assert not (home / ".claude" / "commands" / "shared.md").exists()
-    assert kinds(ctx, "symlink-created") == []
+    assert created(ctx) == []
 
 
 def test_collision_two_dir_true_rows_same_dest_aborts(
@@ -5496,7 +3155,7 @@ def test_collision_two_dir_true_rows_same_dest_aborts(
     assert code == 2
     assert "commands/shared.md" in out
     assert "commands-b/shared.md" in out
-    assert kinds(ctx, "symlink-created") == []
+    assert created(ctx) == []
 
 
 def test_check_links_dir_true_clean_state_reports_nothing(home, dir_repo, capsys):
@@ -5567,31 +3226,40 @@ def _tasklist(stdout: str) -> subprocess.CompletedProcess[str]:
     return subprocess.CompletedProcess(args=[], returncode=0, stdout=stdout, stderr="")
 
 
-def test_vscode_process_running_true_on_match(monkeypatch) -> None:
-    # Non-English sample string confirms the regex matches the image name
-    # directly, not the (per-locale) "no tasks found" phrasing.
-    stdout = (
-        "イメージ名                       PID セッション名\n"
-        "========================= ======== ================\n"
-        "Code.exe                     1234 Console\n"
-    )
-    monkeypatch.setattr(install.subprocess, "run", lambda *a, **k: _tasklist(stdout))
-    assert install._vscode_process_running() is True
 
 
-def test_vscode_process_running_false_on_no_match(monkeypatch) -> None:
-    stdout = "INFO: No tasks are running which match the specified criteria.\n"
-    monkeypatch.setattr(install.subprocess, "run", lambda *a, **k: _tasklist(stdout))
-    assert install._vscode_process_running() is False
+# ── links record ──────────────────────────────────────────────────────────────
 
 
-@pytest.mark.parametrize(
-    "error",
-    [subprocess.TimeoutExpired(cmd="tasklist.exe", timeout=5), FileNotFoundError()],
-)
-def test_vscode_process_running_none_when_undetermined(monkeypatch, error) -> None:
-    def _raise(*a, **k):
-        raise error
+def test_orphan_cleanup_works_across_separate_runs(home, dir_repo, offline_install):
+    """The second run is a fresh process: only the saved record links the two."""
+    root = dir_repo / "local" / "claude" / "commands"
+    (root / "foo.md").write_text("foo\n")
+    install.run_install(dir_repo_ctx(home, dir_repo), [dir_true_spec()])
+    dest = home / ".claude" / "commands" / "foo.md"
+    assert dest.is_symlink()
 
-    monkeypatch.setattr(install.subprocess, "run", _raise)
-    assert install._vscode_process_running() is None
+    (root / "foo.md").unlink()
+    second = dir_repo_ctx(home, dir_repo)
+    install.run_install(second, [dir_true_spec()])
+
+    assert not dest.exists() and not dest.is_symlink()
+    assert recorded(second) == {}
+
+
+def test_unreadable_links_record_is_reported_and_removes_nothing(
+    home, dir_repo, offline_install
+):
+    root = dir_repo / "local" / "claude" / "commands"
+    (root / "foo.md").write_text("foo\n")
+    install.run_install(dir_repo_ctx(home, dir_repo), [dir_true_spec()])
+    dest = home / ".claude" / "commands" / "foo.md"
+    record = home / ".local" / "state" / "dotfiles" / "links.json"
+    record.write_text("{not json")
+
+    (root / "foo.md").unlink()
+    ctx = dir_repo_ctx(home, dir_repo)
+    install.run_install(ctx, [dir_true_spec()])
+
+    assert dest.is_symlink()  # the orphan survives: no record, no deletion
+    assert any("orphan cleanup" in item for item in ctx.reporter.skipped)

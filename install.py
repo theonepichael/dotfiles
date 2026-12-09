@@ -12,10 +12,11 @@ Two properties from the shell version are load-bearing and preserved here:
   package mirror must not stop the steps after it. Every failure is
   collected by :class:`Reporter` and printed loudly in the end-of-run
   summary; the exit code is 1 if anything was skipped, 0 otherwise.
-* **Every file mutation is recorded** to an append-only history log
-  (``~/.local/state/dotfiles/history.jsonl``) that never gets truncated, so
-  ``--rollback`` reverses *every* run ever recorded, not just the most
-  recent one. Packages are reported but never uninstalled.
+* **It never deletes your files.** A real file where a link belongs is
+  moved aside to ``<name>.bak`` (and the run skips, rather than overwrite,
+  if that ``.bak`` already exists). There is no undo: a link is undone by
+  deleting it, and ``links.json`` in the state directory only remembers
+  which links this installer made, so orphan cleanup can find them.
 
 The dotfile symlink table itself lives in ``links.toml`` next to this file,
 not in code — see that file's header for the per-entry schema.
@@ -43,15 +44,12 @@ import tempfile
 import tomllib
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field, replace
-from datetime import datetime
 from pathlib import Path
 from typing import NoReturn
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "claude" / "scripts"))
 
 import dotfiles_cli_common as cli_common  # noqa: E402 — sibling dir inserted above
-
-import uninstall_state
 
 VALID_HARNESSES = ("claude", "copilot", "opencode", "agy", "pi", "codex")
 VALID_PROFILES = ("personal", "work")
@@ -128,23 +126,20 @@ CAPS_LOCK_TO_ESCAPE = [
 ]
 
 USAGE = """\
-usage: ./install.sh --harness=<claude,copilot,opencode,agy,pi,codex>[,...]|all [--profile=personal|work] [--rollback] [--wipe] [--force] [--dry-run] [--no-nvim-pin] [--reseed | --adopt] [--quiet | --verbose]
-       ./install.sh --uninstall [--yes] [--dry-run] [--quiet | --verbose]
+usage: ./install.sh --harness=<claude,copilot,opencode,agy,pi,codex>[,...]|all [--profile=personal|work] [--force] [--dry-run] [--no-nvim-pin] [--reseed | --adopt] [--quiet | --verbose]
        ./install.sh --check-links [--harness=...] [--profile=personal|work] [--quiet | --verbose]
 
   --quiet, -q   suppress non-essential output
   --verbose, -v emit extra diagnostic messages to stderr
-  --harness   required for an install run; not needed by the undo/audit
-              actions (--rollback, --uninstall, --check-links), though
-              --check-links accepts it to scope which entries apply.
+  --harness   required for an install run; --check-links accepts it to
+              scope which entries apply.
               Comma-separated, at least one of:
               claude, copilot, opencode, agy, pi, codex. Or all, alone: every
               harness (--profile=work leaves out opencode). No default — every
               run must state its intent explicitly. Purely additive: omitting a harness
               you previously selected does NOT uninstall or clean it up,
-              it just skips re-provisioning it this run. Removal is a
-              --rollback concern (reverses every run recorded in the
-              history file, not just the most recent one) or manual cleanup.
+              it just skips re-provisioning it this run. Removal is manual
+              cleanup.
   --profile   personal (default) or work. Controls machine-level concerns:
               excludes every personal-only managed service (watchcommit),
               excludes personal API-key setup, seeds
@@ -153,38 +148,12 @@ usage: ./install.sh --harness=<claude,copilot,opencode,agy,pi,codex>[,...]|all [
               never installed on a work machine, regardless of --harness.
               Otherwise never restricts which harness(es) you can choose —
               --profile=work --harness=claude is honored as stated.
-  --rollback  reverse every file mutation (symlinks, copies, backups) ever
-              recorded across all past runs, using the history file, then
-              exit. Not limited to the most recent run — running install.sh
-              several times over weeks and then rolling back undoes all of
-              it in one shot, oldest run included. Packages are reported
-              but never uninstalled. Must be used alone (no --harness,
-              --profile, or --force) — except --dry-run and --wipe, see
-              below.
-  --wipe      modifier for --rollback: instead of restoring the original
-              pre-dotfiles files from their .bak backups, deletes the
-              backups outright, so nothing dotfiles-related is left behind.
-              Also sweeps untracked state the installer creates but never
-              records in its history — Neovim's XDG state dirs
-              (~/.local/share/nvim, ~/.local/state/nvim, ~/.cache/nvim) and,
-              on Linux, every managed systemd --user service (disabled
-              and stopped). These are NOT where a Neovim binary itself
-              belongs — a self-contained Neovim install (its share/nvim/
-              runtime tree) must live outside ~/.local/share/nvim (e.g.
-              ~/.local/opt/neovim, what _install_neovim_fallback uses), or
-              --wipe deletes it along with everything else here. Packages
-              are still never touched. Excludes the
-              macOS watchcommit launchd agent, Rectangle preferences, and
-              the Caps Lock→Escape remap — no clean filesystem-delete
-              equivalent for those. Requires --rollback.
   --force     override the work-profile guard on a machine previously
               provisioned with --profile=work
   --dry-run   print what every step would do without doing it: no packages
-              installed, no files written/symlinked/removed, no history
-              written. Detection (what's already installed, which
+              installed, no files written/symlinked/removed. Detection (what's already installed, which
               profile/harness branches apply) still runs for real, so the
-              preview reflects actual machine state. The one flag allowed
-              alongside --rollback, to preview an undo before running it.
+              preview reflects actual machine state.
   --no-nvim-pin  Linux only. By default, _install_neovim_fallback always
               ends up with ~/.local/bin/nvim pinned to
               NEOVIM_FALLBACK_VERSION, even when the distro's own neovim
@@ -198,33 +167,17 @@ usage: ./install.sh --harness=<claude,copilot,opencode,agy,pi,codex>[,...]|all [
               settings.json/keybindings.json, Claude Code settings.json,
               opencode.jsonc, Pi settings.json) with the repo's current
               version, instead of only reporting drift. The pre-existing
-              file is backed up to
-              <name>.bak once, the first time a given file is reseeded;
-              later reseeds of the same file reuse that backup rather than
-              overwriting it again. Cannot be combined with --rollback.
+              file is moved to <name>.bak first; if a <name>.bak already
+              exists the reseed is skipped until you remove or rename it.
   --adopt     copy every drifted live copy-once seed back into the repository
               (the reverse of --reseed), scoped to the selected harnesses and
               WSL VS Code files. The repo seed must be tracked and clean;
-              adoption creates no backup or history entry and leaves the seed
+              adoption creates no backup and leaves the seed
               dirty by design, so commit it before adopting another edit.
               Missing live files are left missing. Empty, unreadable, dirty,
               untracked, or unparseable opencode.jsonc files are skipped;
               live opencode allowlist bypasses are refused. Cannot be combined
-              with --reseed, --rollback, --uninstall, or --check-links.
-  --uninstall    remove or restore everything a past install run (future
-              installs only — this reasons entirely from a baseline
-              recorded at install time, not from history.jsonl) owns on
-              this machine: files, symlinks, packages, runtimes, and
-              services. Must be used alone — the only other flags allowed
-              alongside it are --yes and --dry-run. Refuses with no baseline
-              recorded (exit 2). Prints a full preflight report and, on a
-              real (non-dry-run) run, requires typing the exact token
-              UNINSTALL to proceed unless --yes is passed. This is
-              local-footprint cleanup, not forensic erasure — see README.md
-              for the separate, genuinely destructive WSL unregister/
-              recreate path for a guaranteed pristine reset.
-  --yes       skip --uninstall's interactive confirmation prompt. Only valid
-              alongside --uninstall.
+              with --reseed or --check-links.
   --check-links
               audit the live symlinks against links.toml and exit. Strictly
               read-only: nothing is created, removed, or repointed, so this
@@ -233,7 +186,7 @@ usage: ./install.sh --harness=<claude,copilot,opencode,agy,pi,codex>[,...]|all [
               gone), wrong-target (the link points somewhere other than
               links.toml says), not-a-symlink (a real file sits where a
               link belongs), orphaned (a symlink an earlier run recorded
-              in the history that no links.toml entry produces anymore,
+              in links.json that no links.toml entry produces anymore,
               e.g. the entry was deleted or its dest renamed), and
               unmanaged (a file sitting in a directory links.toml declares
               exclusive via a [[managed_dir]] row, that no [[link]] row
@@ -265,8 +218,6 @@ Examples:
   ./install.sh --harness=claude,agy
   ./install.sh --harness=all            # every harness
   ./install.sh --dry-run --harness=claude
-  ./install.sh --dry-run --rollback
-  ./install.sh --rollback --wipe        # full rollback to a blank slate
   ./install.sh --check-links            # read-only symlink audit
   ./install.sh --check-links --report-uninstalled  # also flag never-installed links
 
@@ -340,9 +291,8 @@ PALETTE = Palette(False)
 class Reporter:
     """Collects every step that didn't run, for the end-of-run summary.
 
-    Install steps and rollback steps each get their own reporter so their
-    tallies (and exit codes) stay separate, mirroring the shell version's
-    two arrays.
+    Every skipped step is listed in the end-of-run summary and makes the
+    exit code 1.
     """
 
     skipped: list[str] = field(default_factory=list)
@@ -365,180 +315,56 @@ class Reporter:
         return len(self.skipped)
 
 
-# ── run history (drives --rollback) ───────────────────────────────────────────
+# ── links record ──────────────────────────────────────────────────────────────
 
 
 @dataclass
-class Manifest:
-    """Append-only JSON Lines history of every file mutation, across all runs.
+class LinksRecord:
+    """The symlink destinations this installer manages, for orphan cleanup.
 
-    One JSON object per line, never truncated at the start of a run — that
-    is what makes ``--rollback`` a full-history undo rather than a
-    last-run-only one. A completed (non-dry-run) rollback deletes the file,
-    which is correct: at that point every recorded mutation really has been
-    undone, so the next run starts from a genuinely fresh history instead of
-    one padded with already-reversed entries.
-
-    Entry kinds:
-        ``run``               ``timestamp``, ``profile``
-        ``symlink-created``   ``dest``, ``src`` (the link's recorded target)
-        ``file-copied``       ``dest``
-        ``file-backed-up``    ``dest``, ``backup``
-        ``package-installed`` ``name``
+    A small JSON object (``{dest: src}``) rewritten at the end of every real
+    run. It holds no history and supports no undo: its only job is to let the
+    next run recognise a link it created whose ``links.toml`` row has since
+    been deleted. An unreadable record is reported and treated as empty, so
+    orphan cleanup then removes nothing rather than guessing.
     """
 
-    path: Path
-    dry_run: bool = False
-    _entries_cache: list[dict[str, object]] | None = field(
-        default=None, repr=False, compare=False
-    )
-
-    def init_run(self, profile: str, quiet: bool = False) -> None:
-        """Open a new run in the history (or preview doing so)."""
-        if self.dry_run:
-            cli_common.qprint(
-                PALETTE.dim(f"  [dry-run] would record a new run in {self.path}"),
-                quiet=quiet,
-            )
+    def __init__(self, path: Path, *, dry_run: bool = False) -> None:
+        self.path = path
+        self.dry_run = dry_run
+        self.error: str | None = None
+        self.links: dict[str, str] = {}
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
             return
-        stamp = datetime.now().astimezone().isoformat(timespec="seconds")
-        self._append({"kind": "run", "timestamp": stamp, "profile": profile})
+        except (OSError, ValueError) as exc:
+            self.error = f"could not read {path}: {exc}"
+            return
+        if not isinstance(raw, dict) or not all(
+            isinstance(k, str) and isinstance(v, str) for k, v in raw.items()
+        ):
+            self.error = f"{path} is not a {{dest: src}} object"
+            return
+        self.links = raw
 
     def record_symlink(self, dest: Path, src: Path) -> None:
-        """Record a symlink this run created, along with what it points at."""
-        self._record({"kind": "symlink-created", "dest": str(dest), "src": str(src)})
+        """Note that this run manages ``dest`` as a link to ``src``."""
+        self.links[str(dest)] = str(src)
 
-    def record_copy(self, dest: Path) -> None:
-        """Record a file this run created by copying or downloading."""
-        self._record({"kind": "file-copied", "dest": str(dest)})
+    def forget(self, dests: set[Path]) -> None:
+        """Drop destinations that were removed as orphans."""
+        for dest in dests:
+            self.links.pop(str(dest), None)
 
-    def record_backup(self, dest: Path, backup: Path) -> None:
-        """Record a pre-existing file this run moved aside."""
-        self._record(
-            {"kind": "file-backed-up", "dest": str(dest), "backup": str(backup)}
-        )
-
-    def record_package(self, name: str) -> None:
-        """Record an installed package (reported, never uninstalled, on undo)."""
-        self._record({"kind": "package-installed", "name": name})
-
-    def entries(self) -> list[dict[str, object]]:
-        """Read every recorded entry, oldest first.
-
-        Memoized on the instance: this file only changes through this same
-        instance's ``_append``/``remove_symlink_entries``, both of which
-        invalidate the cache below, so re-reading and re-parsing an
-        unchanged (and, on a long-lived machine, ever-growing) history file
-        on every one of a run's several callers (``has_backup``, the
-        orphan-link sweep, the live-backup-paths sweep) is pure waste.
-
-        Unparseable lines are dropped rather than raising: a truncated last
-        line (power loss mid-append) must not make the whole history
-        unrollbackable. A missing file (no run has ever recorded anything
-        yet) returns an empty list rather than raising ``FileNotFoundError``
-        — callers on the normal (non-rollback) install path, like
-        ``--reseed``'s ``has_backup`` lookup, hit this on a fresh machine
-        and have no external existence guard of their own.
-        """
-        if self._entries_cache is not None:
-            return self._entries_cache
-        if not self.path.is_file():
-            self._entries_cache = []
-            return self._entries_cache
-        entries: list[dict[str, object]] = []
-        for line in self.path.read_text(encoding="utf-8").splitlines():
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                parsed = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if isinstance(parsed, dict):
-                entries.append(parsed)
-        self._entries_cache = entries
-        return entries
-
-    def remove_symlink_entries(self, dests: set[Path]) -> None:
-        """Drop every recorded ``symlink-created`` entry for the given destinations.
-
-        Used by the automatic orphan-cleanup pass: those symlinks are gone
-        from disk, so leaving their entries would make a later
-        ``--rollback`` try (harmlessly, but confusingly) to remove
-        something that no longer exists. A whole-file rewrite rather than
-        an append, since this drops entries instead of adding one — same
-        temp-file + ``os.replace`` convention as :func:`_adopt_file`.
-        """
-        if self.dry_run or not self.path.is_file():
-            return
-        dest_strs = {str(d) for d in dests}
-        kept = [
-            entry
-            for entry in self.entries()
-            if not (
-                entry.get("kind") == "symlink-created"
-                and entry.get("dest") in dest_strs
-            )
-        ]
-        fd, temp_name = tempfile.mkstemp(prefix=".history.jsonl-", dir=self.path.parent)
-        temp_path = Path(temp_name)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                for entry in kept:
-                    handle.write(json.dumps(entry) + "\n")
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.replace(temp_path, self.path)
-            self._entries_cache = None
-        except OSError:
-            temp_path.unlink(missing_ok=True)
-            raise
-
-    def has_backup(self, dest: Path) -> bool:
-        """Return whether a ``file-backed-up`` entry exists for ``dest``.
-
-        The source of truth for "has this dest's true original already been
-        preserved," not merely whether a ``<name>.bak`` file happens to
-        exist on disk — see ``seed_file``'s reseed branch.
-        """
-        return any(
-            entry.get("kind") == "file-backed-up" and entry.get("dest") == str(dest)
-            for entry in self.entries()
-        )
-
-    def _record(self, entry: dict[str, object]) -> None:
+    def save(self) -> None:
+        """Atomically rewrite the record (no-op under ``--dry-run``)."""
         if self.dry_run:
             return
-        self._append(entry)
-
-    def _append(self, entry: dict[str, object]) -> None:
-        """Durably append one JSON object as a line.
-
-        Appends (rather than the temp-file + ``os.replace`` dance the repo's
-        other Python scripts use for whole-file writes) because a single
-        ``write`` of one short line under ``O_APPEND`` is already atomic
-        with respect to other appenders; flush + fsync is what makes it
-        survive a crash. The containing directory is fsynced the first time
-        the file is created so the new directory entry is durable too.
-        """
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        is_new = not self.path.exists()
-        with open(self.path, "a", encoding="utf-8") as handle:
-            handle.write(json.dumps(entry) + "\n")
-            handle.flush()
-            os.fsync(handle.fileno())
-        if is_new:
-            _fsync_dir(self.path.parent)
-        self._entries_cache = None
-
-
-def _fsync_dir(directory: Path) -> None:
-    """fsync a directory so a newly created entry within it is durable."""
-    fd = os.open(str(directory), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
+        tmp = self.path.with_name(self.path.name + ".tmp")
+        tmp.write_text(json.dumps(self.links, indent=2, sort_keys=True) + "\n")
+        os.replace(tmp, self.path)
 
 
 # ── options and run context ───────────────────────────────────────────────────
@@ -550,15 +376,11 @@ class Options:
 
     harnesses: tuple[str, ...] = ()
     profile: str = "personal"
-    rollback: bool = False
     force: bool = False
     dry_run: bool = False
-    wipe: bool = False
     no_nvim_pin: bool = False
     reseed: bool = False
     adopt: bool = False
-    uninstall: bool = False
-    yes: bool = False
     check_links: bool = False
     report_uninstalled: bool = False
     quiet: bool = False
@@ -567,24 +389,20 @@ class Options:
 
 @dataclass
 class Context:
-    """Everything a step needs: paths, options, history, and the skip tally."""
+    """Everything a step needs: paths, options, the links record, and the skip tally."""
 
     dotfiles: Path
     home: Path
     opts: Options
-    manifest: Manifest
+    links_record: LinksRecord
     reporter: Reporter
     system: str
     is_wsl: bool
     neovim_fallback_failure: str | None = None
-    # Set by capture_uninstall_baseline (Linux, non-dry-run only); package/
-    # npm-harness installers record transactions onto it as they run, and
-    # run_install saves it back to baseline.json once, after every step.
-    uninstall_baseline: uninstall_state.Baseline | None = None
 
     @property
     def state_dir(self) -> Path:
-        """Where the history log and profile marker live."""
+        """Where the links record and profile marker live."""
         return self.home / ".local" / "state" / "dotfiles"
 
     @property
@@ -634,7 +452,7 @@ def build_context(opts: Options, dotfiles: Path | None = None) -> Context:
         dotfiles=root,
         home=home,
         opts=opts,
-        manifest=Manifest(state_dir / "history.jsonl", dry_run=opts.dry_run),
+        links_record=LinksRecord(state_dir / "links.json", dry_run=opts.dry_run),
         reporter=Reporter(),
         system=system,
         is_wsl=detect_wsl(system),
@@ -693,15 +511,11 @@ def parse_args(argv: Sequence[str]) -> Options:
             "--profile=work"
         ),
     )
-    parser.add_argument("--rollback", action="store_true")
-    parser.add_argument("--wipe", action="store_true")
     parser.add_argument("--force", action="store_true")
     parser.add_argument("--dry-run", dest="dry_run", action="store_true")
     parser.add_argument("--no-nvim-pin", dest="no_nvim_pin", action="store_true")
     parser.add_argument("--reseed", action="store_true")
     parser.add_argument("--adopt", action="store_true")
-    parser.add_argument("--uninstall", action="store_true")
-    parser.add_argument("--yes", action="store_true")
     parser.add_argument("--check-links", dest="check_links", action="store_true")
     parser.add_argument(
         "--report-uninstalled", dest="report_uninstalled", action="store_true"
@@ -764,71 +578,19 @@ def parse_args(argv: Sequence[str]) -> Options:
     if args.adopt and args.reseed:
         _fail("--adopt and --reseed cannot be used together")
 
-    # --uninstall is a standalone, undo-everything action, checked first (ahead
-    # of --rollback's own alone-check below) so `--rollback --uninstall` names
-    # the --uninstall conflict, not the rollback one. Written out literally
-    # rather than copied from --rollback's check — --wipe and --no-nvim-pin
-    # are deliberately included here for reasons specific to --uninstall that
-    # don't apply to --rollback.
-    if args.uninstall and (
-        args.rollback
-        or args.wipe
-        or harness_set
-        or args.profile != "personal"
-        or args.force
-        or args.reseed
-        or args.adopt
-        or args.no_nvim_pin
-        or args.check_links
-    ):
-        _fail("--uninstall must be used alone, with no other flags")
-
-    # --check-links is a read-only audit, so unlike --uninstall/--rollback it
-    # tolerates the two flags that scope *which* links.toml entries it
-    # considers (--harness, --profile). Everything else either mutates the
-    # machine or previews a mutation, and would be silently ignored here.
-    # Checked ahead of --rollback's own alone-check so
-    # `--rollback --check-links` names the audit flag, matching how --uninstall
-    # takes precedence above.
+    # --check-links is a read-only audit, so it tolerates the two flags that
+    # scope *which* links.toml entries it considers (--harness, --profile).
+    # Everything else either mutates the machine or previews a mutation, and
+    # would be silently ignored here.
     if args.check_links and (
-        args.rollback
-        or args.wipe
-        or args.force
-        or args.reseed
-        or args.adopt
-        or args.no_nvim_pin
-        or args.dry_run
+        args.force or args.reseed or args.adopt or args.no_nvim_pin or args.dry_run
     ):
         _fail("--check-links must be used alone, apart from --harness and --profile")
-
-    if args.yes and not args.uninstall:
-        _fail("--yes can only be used with --uninstall")
-
-    # --rollback is an undo-only action. Rejecting --profile/--force
-    # alongside it (not just --harness) keeps them from being silently
-    # ignored, which would mislead someone into thinking they rolled back
-    # "as work" or similar.
-    if args.rollback and (
-        harness_set
-        or args.profile != "personal"
-        or args.force
-        or args.reseed
-        or args.adopt
-    ):
-        _fail("--rollback must be used alone, with no other flags")
-
-    if args.wipe and not args.rollback:
-        _fail("--wipe can only be used with --rollback")
 
     if args.report_uninstalled and not args.check_links:
         _fail("--report-uninstalled can only be used with --check-links")
 
-    if (
-        not args.rollback
-        and not args.uninstall
-        and not args.check_links
-        and not harness_set
-    ):
+    if not args.check_links and not harness_set:
         _fail(
             "no --harness specified — pass at least one of: "
             "claude, copilot, opencode, agy, pi, codex, or all",
@@ -845,15 +607,11 @@ def parse_args(argv: Sequence[str]) -> Options:
     return Options(
         harnesses=tuple(seen),
         profile=args.profile,
-        rollback=args.rollback,
         force=args.force,
         dry_run=args.dry_run,
-        wipe=args.wipe,
         no_nvim_pin=args.no_nvim_pin,
         reseed=args.reseed,
         adopt=args.adopt,
-        uninstall=args.uninstall,
-        yes=args.yes,
         check_links=args.check_links,
         report_uninstalled=args.report_uninstalled,
         quiet=args.quiet,
@@ -1005,9 +763,7 @@ def install_mac_packages(ctx: Context) -> None:
         )
     else:
         _header("==> Installing formulae...", quiet=ctx.opts.quiet)
-        if run_command(["brew", "install", *needed_formulae]).ok:
-            ctx.manifest.record_package("brew formulae")
-        else:
+        if not run_command(["brew", "install", *needed_formulae]).ok:
             ctx.reporter.skip("brew formulae", "brew install failed")
 
     cask_probe = run_command(["brew", "list", "--cask"], capture=True)
@@ -1024,13 +780,84 @@ def install_mac_packages(ctx: Context) -> None:
         )
     else:
         _header("==> Installing casks...", quiet=ctx.opts.quiet)
-        if run_command(["brew", "install", "--cask", *needed_casks]).ok:
-            ctx.manifest.record_package("brew casks")
-        else:
+        if not run_command(["brew", "install", "--cask", *needed_casks]).ok:
             ctx.reporter.skip("brew casks", "brew install --cask failed")
 
 
 # ── packages: Linux ───────────────────────────────────────────────────────────
+
+
+def dpkg_query_command() -> list[str]:
+    """List every installed apt package and its version, tab-separated."""
+    return ["dpkg-query", "-W", "-f=${Package}\t${Version}\n"]
+
+
+def parse_dpkg_query(output: str) -> dict[str, str]:
+    """Parse :func:`dpkg_query_command` output into ``{name: version}``."""
+    versions: dict[str, str] = {}
+    for line in output.splitlines():
+        name, sep, version = line.partition("\t")
+        if sep and name:
+            versions[name] = version.strip()
+    return versions
+
+
+def rpm_qa_command() -> list[str]:
+    """List every installed dnf/rpm package and its version, tab-separated."""
+    return ["rpm", "-qa", "--qf", "%{NAME}\t%{VERSION}-%{RELEASE}\n"]
+
+
+def parse_rpm_qa(output: str) -> dict[str, str]:
+    """Parse :func:`rpm_qa_command` output into ``{name: version}``."""
+    return parse_dpkg_query(output)
+
+
+def npm_ls_global_command() -> list[str]:
+    """List globally installed npm packages as JSON."""
+    return ["npm", "ls", "-g", "--depth=0", "--json"]
+
+
+def parse_npm_ls_global(output: str) -> dict[str, str]:
+    """Parse :func:`npm_ls_global_command` JSON output into ``{name: version}``.
+
+    Unparseable or unexpectedly-shaped output yields ``{}`` rather than
+    raising — a probe failure is signaled by the caller checking the
+    command's own exit status, not by this parser guessing.
+    """
+    try:
+        data = json.loads(output)
+    except json.JSONDecodeError:
+        return {}
+    deps = data.get("dependencies") if isinstance(data, dict) else None
+    if not isinstance(deps, dict):
+        return {}
+    versions: dict[str, str] = {}
+    for name, info in deps.items():
+        if isinstance(info, dict) and isinstance(info.get("version"), str):
+            versions[name] = info["version"]
+    return versions
+
+
+def uv_tool_list_command() -> list[str]:
+    """List installed ``uv tool`` packages and their versions."""
+    return ["uv", "tool", "list"]
+
+
+def parse_uv_tool_list(output: str) -> dict[str, str]:
+    """Parse :func:`uv_tool_list_command` output into ``{name: version}``.
+
+    Each installed tool is a non-indented ``<name> v<version>`` line,
+    followed by indented lines naming the executables it provides — those
+    are skipped by only matching lines with no leading whitespace.
+    """
+    versions: dict[str, str] = {}
+    for line in output.splitlines():
+        if not line or line[0].isspace():
+            continue
+        name, sep, version = line.strip().partition(" ")
+        if sep and version.startswith("v"):
+            versions[name] = version[1:]
+    return versions
 
 
 def _capture_package_snapshot(manager: str) -> dict[str, str] | None:
@@ -1038,21 +865,18 @@ def _capture_package_snapshot(manager: str) -> dict[str, str] | None:
 
     Returns None on a failed/unavailable probe — callers must skip
     recording that transaction entirely rather than record a misleading
-    empty snapshot, since nothing downstream can yet distinguish "empty"
-    from "probe failed" for transaction data (that distinction matters for
-    uninstall-time removal decisions, which are not implemented yet — see
-    execute_uninstall's docstring).
+    empty snapshot; callers only use it to skip already-installed packages.
     """
     probes: dict[str, tuple[list[str], Callable[[str], dict[str, str]]]] = {
-        "apt": (uninstall_state.dpkg_query_command(), uninstall_state.parse_dpkg_query),
-        "dnf": (uninstall_state.rpm_qa_command(), uninstall_state.parse_rpm_qa),
+        "apt": (dpkg_query_command(), parse_dpkg_query),
+        "dnf": (rpm_qa_command(), parse_rpm_qa),
         "npm": (
-            uninstall_state.npm_ls_global_command(),
-            uninstall_state.parse_npm_ls_global,
+            npm_ls_global_command(),
+            parse_npm_ls_global,
         ),
         "uv-tool": (
-            uninstall_state.uv_tool_list_command(),
-            uninstall_state.parse_uv_tool_list,
+            uv_tool_list_command(),
+            parse_uv_tool_list,
         ),
     }
     command, parse = probes[manager]
@@ -1060,32 +884,9 @@ def _capture_package_snapshot(manager: str) -> dict[str, str] | None:
     return parse(result.stdout) if result.ok else None
 
 
-def _record_package_transaction(
-    ctx: Context,
-    manager: str,
-    requested: list[str],
-    before: dict[str, str] | None,
-    after: dict[str, str] | None,
-    epoch: dict[str, str] | None,
-) -> None:
-    """Record one package transaction onto ctx.uninstall_baseline, if tracking."""
-    if ctx.uninstall_baseline is None or before is None or after is None:
-        return
-    uninstall_state.record_transaction(
-        ctx.uninstall_baseline,
-        manager=manager,
-        requested=requested,
-        before=before,
-        after=after,
-        captured_at=datetime.now().astimezone().isoformat(timespec="seconds"),
-        epoch=epoch,
-    )
-
-
 def _install_linux_packages_one_by_one(
     ctx: Context,
     manager: str,
-    epoch: dict[str, str] | None,
     *,
     installed: dict[str, str] | None = None,
 ) -> None:
@@ -1104,15 +905,7 @@ def _install_linux_packages_one_by_one(
     )
     _header(f"==> Installing packages ({manager})...", quiet=ctx.opts.quiet)
     if installed is None and not ctx.opts.dry_run:
-        installed = epoch if epoch is not None else _capture_package_snapshot(manager)
-    tracking = ctx.uninstall_baseline is not None
-    # Chained forward across the loop instead of re-querying the whole
-    # package database (dpkg-query/rpm -qa) before and after every single
-    # package: each package's "after" snapshot is the next package's
-    # "before" snapshot, since nothing else mutates the package manager's
-    # state between our own sequential installs. Cuts ~2 full-database
-    # queries per package down to ~1 for a fresh multi-package install.
-    before = installed if tracking else None
+        installed = _capture_package_snapshot(manager)
     for pkg in LINUX_PACKAGES:
         if ctx.opts.dry_run:
             _preview(f"would run: {' '.join(base)} {pkg}", quiet=ctx.opts.quiet)
@@ -1124,12 +917,7 @@ def _install_linux_packages_one_by_one(
             )
             continue
         outcome = run_command([*base, pkg])
-        after = _capture_package_snapshot(manager) if tracking else None
-        _record_package_transaction(ctx, manager, [pkg], before, after, epoch)
-        before = after
-        if outcome.ok:
-            ctx.manifest.record_package(pkg)
-        else:
+        if not outcome.ok:
             ctx.reporter.skip(
                 f"{manager} package: {pkg}",
                 "not available in this release's repos, or install failed",
@@ -1157,7 +945,7 @@ def _shim(ctx: Context, shim_name: str, real_name: str) -> None:
     if target.is_symlink() or target.exists():
         target.unlink()
     target.symlink_to(real_path)
-    ctx.manifest.record_symlink(target, real_path)
+    ctx.links_record.record_symlink(target, real_path)
     cli_common.qprint(
         PALETTE.ok(f"  shimmed {shim_name} → {real_name}"), quiet=ctx.opts.quiet
     )
@@ -1174,7 +962,6 @@ def _install_uv(ctx: Context) -> None:
         return
     _header("==> Installing uv...", quiet=ctx.opts.quiet)
     if run_command("curl -LsSf https://astral.sh/uv/install.sh | sh", shell=True).ok:
-        ctx.manifest.record_package("uv")
         # The installer writes ~/.local/bin/env for shells to source; this
         # process can't source it, so put the same directory on PATH
         # directly, otherwise the `uv tool install ruff` step below can't
@@ -1236,15 +1023,7 @@ def _install_nerd_font(ctx: Context) -> None:
             ).ok
         if downloaded and extracted:
             marker.write_text(f"{NERD_FONT_VERSION}\n")
-            ctx.manifest.record_package(f"JetBrainsMono Nerd Font v{NERD_FONT_VERSION}")
             run_command(["fc-cache", "-f", str(font_dir)], capture=True)
-            # Snapshotted after fc-cache deliberately: anything it leaves
-            # inside the font directory is still installer-produced, so it
-            # belongs in the manifest. This is uninstall's only evidence of
-            # what the installer put here, and the last chance to take it
-            # before the user can add fonts of their own.
-            if ctx.uninstall_baseline is not None:
-                uninstall_state.record_installed_tree(ctx.uninstall_baseline, font_dir)
             cli_common.qprint(
                 PALETTE.ok(f"  installed to {font_dir}"), quiet=ctx.opts.quiet
             )
@@ -1295,9 +1074,9 @@ def _install_neovim_fallback(ctx: Context) -> None:
     distro package already clears the floor — reproducible across machines
     regardless of what apt/dnf happens to ship. ``--no-nvim-pin`` restores
     the old rescue-only behavior: only install when the Neovim currently on
-    PATH is missing, too old, or has a broken runtime (this repo's own
-    incident — see _wipe_neovim_dirs). Either way, installs land in
-    ~/.local/opt/neovim (never ~/.local/share/nvim — see the warning there)
+    PATH is missing, too old, or has a broken runtime. Either way, installs
+    land in ~/.local/opt/neovim (never ~/.local/share/nvim, which holds
+    Neovim's own state)
     with ~/.local/bin/nvim symlinked at it.
     """
     if _fallback_already_pinned(ctx):
@@ -1357,24 +1136,12 @@ def _install_neovim_fallback(ctx: Context) -> None:
             extracted_dir = candidates[0] if len(candidates) == 1 else None
         if extracted and extracted_dir and extracted_dir.is_dir():
             if prefix.exists() or prefix.is_symlink():
-                # Only consult the baseline when there's actually something
-                # at prefix that removal could affect -- a clean install
-                # (nothing here yet) must never be gated on
-                # uninstall_baseline, since there's nothing to protect
-                # against either way.
-                if ctx.uninstall_baseline is None:
-                    # is_linux and not dry_run always hold whenever prefix
-                    # already exists on a real run (_install_neovim_fallback
-                    # only runs under install_linux_packages, and returns
-                    # before this point under --dry-run; capture_uninstall_baseline
-                    # is a no-op under the identical condition) -- this is a
-                    # defensive fallback for that invariant breaking in a
-                    # future refactor, not an expected path today. Fails
-                    # *safe* (skip) rather than reproducing the unguarded
-                    # clobber this check exists to remove.
+                # The prefix is this installer's own vendor directory. Replace
+                # it only when it still looks like a Neovim install, so an
+                # unexpected directory at this path is never deleted.
+                if not (prefix / "bin" / "nvim").exists():
                     ctx.neovim_fallback_failure = (
-                        "no uninstall baseline available to verify this "
-                        "install is safe to replace"
+                        "the existing directory does not look like a Neovim install"
                     )
                     ctx.reporter.skip(
                         "Neovim fallback install",
@@ -1382,32 +1149,12 @@ def _install_neovim_fallback(ctx: Context) -> None:
                         f"{ctx.display(prefix)} by hand, then re-run to reinstall",
                     )
                     return
-
-                verdict = uninstall_state.installed_tree_verdict(
-                    ctx.uninstall_baseline, prefix
-                )
-                if verdict == uninstall_state.TREE_MODIFIED:
-                    ctx.neovim_fallback_failure = (
-                        "existing install may contain changes you made after installing"
-                    )
-                    ctx.reporter.skip(
-                        "Neovim fallback install",
-                        f"{ctx.neovim_fallback_failure} (unproven safe to "
-                        f"remove) — remove {ctx.display(prefix)} by hand, "
-                        "then re-run to reinstall",
-                    )
-                    return
-
-                # TREE_UNCHANGED or TREE_UNRECORDED (self-heal) -- proceed.
                 if prefix.is_symlink() or prefix.is_file():
                     prefix.unlink()
                 elif prefix.is_dir():
                     shutil.rmtree(prefix)
             prefix.parent.mkdir(parents=True, exist_ok=True)
             shutil.move(str(extracted_dir), str(prefix))
-            ctx.manifest.record_package(
-                f"Neovim v{NEOVIM_FALLBACK_VERSION} (fallback tarball)"
-            )
 
             nvim_bin = prefix / "bin" / "nvim"
             shim = ctx.home / ".local" / "bin" / "nvim"
@@ -1415,11 +1162,7 @@ def _install_neovim_fallback(ctx: Context) -> None:
             if shim.is_symlink() or shim.exists():
                 shim.unlink()
             shim.symlink_to(nvim_bin)
-            ctx.manifest.record_symlink(shim, nvim_bin)
-            # See the Nerd Font call site: uninstall will only remove this
-            # tree wholesale if it still matches this snapshot exactly.
-            if ctx.uninstall_baseline is not None:
-                uninstall_state.record_installed_tree(ctx.uninstall_baseline, prefix)
+            ctx.links_record.record_symlink(shim, nvim_bin)
             cli_common.qprint(
                 PALETTE.ok(
                     f"  installed to {ctx.display(prefix)}, linked from {ctx.display(shim)}"
@@ -1440,19 +1183,14 @@ def _install_neovim_fallback(ctx: Context) -> None:
 
 
 def _install_ruff_uv_tool(ctx: Context) -> None:
-    """Install ruff via ``uv tool install``, recording a transaction if tracking."""
+    """Install ruff via ``uv tool install``."""
     if not have("uv"):
         ctx.reporter.skip("ruff", "uv unavailable")
         return
     if ctx.opts.dry_run:
         _preview("would run: uv tool install ruff", quiet=ctx.opts.quiet)
         return
-    before = (
-        _capture_package_snapshot("uv-tool")
-        if ctx.uninstall_baseline is not None
-        else None
-    )
-    current = before if before is not None else _capture_package_snapshot("uv-tool")
+    current = _capture_package_snapshot("uv-tool")
     if current is not None and "ruff" in current:
         cli_common.qprint(
             PALETTE.dim(f"  ruff: already installed via uv tool (v{current['ruff']})"),
@@ -1461,27 +1199,16 @@ def _install_ruff_uv_tool(ctx: Context) -> None:
         return
 
     outcome = run_command(["uv", "tool", "install", "ruff"])
-    after = (
-        _capture_package_snapshot("uv-tool")
-        if ctx.uninstall_baseline is not None
-        else None
-    )
-    _record_package_transaction(ctx, "uv-tool", ["ruff"], before, after, epoch=None)
-    if outcome.ok:
-        ctx.manifest.record_package("ruff")
-    else:
+    if not outcome.ok:
         ctx.reporter.skip("ruff", "uv tool install failed")
 
 
 def install_linux_packages(ctx: Context) -> None:
     """Install everything the Linux/WSL branch owns: distro packages and extras."""
     manager = "dnf" if have("dnf") else "apt"
-    # Captured once, immediately before any package-manager mutation this
-    # run makes — used both to skip already-installed packages and as the
-    # comparand for each manager's *first* transaction in the
-    # interference-detection scheme.
+    # Captured once, before any package-manager mutation this run makes, to
+    # skip already-installed packages.
     installed = _capture_package_snapshot(manager) if not ctx.opts.dry_run else None
-    epoch = installed if ctx.uninstall_baseline is not None else None
 
     if manager == "dnf":
         if ctx.opts.dry_run:
@@ -1492,7 +1219,7 @@ def install_linux_packages(ctx: Context) -> None:
                 ctx.reporter.skip(
                     "dnf makecache", "dnf makecache failed (offline or blocked?)"
                 )
-        _install_linux_packages_one_by_one(ctx, "dnf", epoch, installed=installed)
+        _install_linux_packages_one_by_one(ctx, "dnf", installed=installed)
     else:
         if ctx.opts.dry_run:
             _preview("would run: sudo apt-get update", quiet=ctx.opts.quiet)
@@ -1502,7 +1229,7 @@ def install_linux_packages(ctx: Context) -> None:
                 ctx.reporter.skip(
                     "apt update", "apt-get update failed (offline or blocked?)"
                 )
-        _install_linux_packages_one_by_one(ctx, "apt", epoch, installed=installed)
+        _install_linux_packages_one_by_one(ctx, "apt", installed=installed)
 
     _install_neovim_fallback(ctx)
 
@@ -1521,12 +1248,10 @@ def install_linux_packages(ctx: Context) -> None:
         else:
             _header("==> Installing oh-my-posh...", quiet=ctx.opts.quiet)
             bin_dir = ctx.home / ".local" / "bin"
-            if run_command(
+            if not run_command(
                 f"curl -s https://ohmyposh.dev/install.sh | bash -s -- -d {bin_dir}",
                 shell=True,
             ).ok:
-                ctx.manifest.record_package("oh-my-posh")
-            else:
                 ctx.reporter.skip(
                     "oh-my-posh",
                     "installer failed (network blocked, or unzip missing?)",
@@ -1793,10 +1518,8 @@ def _find_link_collision(
 def symlink(ctx: Context, src: Path, dest: Path) -> bool:
     """Link ``dest`` → ``src``, backing up whatever non-symlink is in the way.
 
-    An already-correct symlink is a no-op and is deliberately *not*
-    re-recorded in the history: recording it again on every re-run would
-    make a later rollback try to remove a link an earlier run created and
-    already accounted for.
+    Every link this returns True for is noted in the links record, which is
+    what lets a later run recognise it as an orphan once its row is gone.
 
     Args:
         ctx: The run context.
@@ -1838,12 +1561,18 @@ def symlink(ctx: Context, src: Path, dest: Path) -> bool:
     was_link = dest.is_symlink()
     if dest.exists() and not was_link:
         backup = dest.with_name(dest.name + ".bak")
+        if backup.exists() or backup.is_symlink():
+            ctx.reporter.skip(
+                f"symlink {dest}",
+                f"{dest} is a real file and {backup.name} already exists — "
+                "resolve manually, then re-run",
+            )
+            return False
         try:
             shutil.move(str(dest), str(backup))
         except (OSError, shutil.Error):
             ctx.reporter.skip(f"symlink {dest}", "could not back up existing file")
             return False
-        ctx.manifest.record_backup(dest, backup)
         print(f"  Backing up {dest} → {backup}")
 
     try:
@@ -1857,8 +1586,7 @@ def symlink(ctx: Context, src: Path, dest: Path) -> bool:
         ctx.reporter.skip(f"symlink {dest}", "ln failed")
         return False
 
-    if not was_link:
-        ctx.manifest.record_symlink(dest, src)
+    ctx.links_record.record_symlink(dest, src)
     cli_common.qprint(PALETTE.ok(f"  linked {dest}"), quiet=ctx.opts.quiet)
     return True
 
@@ -2128,7 +1856,6 @@ def seed_file(
         except OSError:
             ctx.reporter.skip(skip_label, "copy failed")
             return ""
-        ctx.manifest.record_copy(dest)
         cli_common.qprint(
             PALETTE.ok(f"  copied {ctx.display(dest)} (from {seed.name})"),
             quiet=ctx.opts.quiet,
@@ -2324,74 +2051,55 @@ def _reseed_file(
     """Back up and overwrite a drifted copy-once seed with the repo's version.
 
     Only called once ``seed_file`` has already confirmed real drift and
-    ``--reseed`` is set. ``dest``'s true original is preserved exactly
-    once, tracked via the manifest (not merely a ``<name>.bak``'s presence
-    on disk — see ``Manifest.has_backup``): a foreign, unrecorded ``.bak``
-    blocks the reseed entirely rather than risking either file, and a
-    recorded backup whose ``.bak`` was since deleted is treated as if no
-    backup had ever been taken.
+    ``--reseed`` is set. The live file is moved to ``<name>.bak`` first. If a
+    ``.bak`` already exists the reseed is skipped: the installer keeps no
+    history, so it cannot tell an earlier backup of its own from anything
+    else, and never overwrites either file to find out.
     """
     backup = dest.with_name(dest.name + ".bak")
-    has_backup = ctx.manifest.has_backup(dest)
-    backup_exists = backup.exists()
-
-    # A .bak this dotfiles tool never recorded — don't touch either file.
-    if not has_backup and backup_exists:
+    if backup.exists() or backup.is_symlink():
         if ctx.opts.dry_run:
             _preview(
-                f"would skip reseeding {ctx.display(dest)} — {backup.name} exists "
-                "but isn't a recorded backup, resolve manually",
+                f"would skip reseeding {ctx.display(dest)} — {backup.name} exists, "
+                "remove or rename it first",
                 quiet=ctx.opts.quiet,
             )
             return drift_desc
         ctx.reporter.skip(
             skip_label,
-            f"{backup} exists but isn't a recorded backup — resolve manually",
+            f"{backup} already exists — remove or rename it, then re-run --reseed",
         )
         return drift_desc
 
-    # True original not (or no longer) safely preserved anywhere.
-    needs_backup = not has_backup or not backup_exists
-
     if ctx.opts.dry_run:
-        if needs_backup:
-            _preview(
-                f"would back up {ctx.display(dest)} → {dest.name}.bak, "
-                f"then reseed from {seed.name}",
-                quiet=ctx.opts.quiet,
-            )
-        else:
-            _preview(
-                f"would reseed {ctx.display(dest)} from {seed.name} (already backed up)",
-                quiet=ctx.opts.quiet,
-            )
+        _preview(
+            f"would back up {ctx.display(dest)} → {dest.name}.bak, "
+            f"then reseed from {seed.name}",
+            quiet=ctx.opts.quiet,
+        )
         return ""
 
-    if needs_backup:
-        try:
-            shutil.move(str(dest), str(backup))
-        except (OSError, shutil.Error):
-            ctx.reporter.skip(skip_label, "reseed backup failed")
-            return ""
-        ctx.manifest.record_backup(dest, backup)
-        cli_common.qprint(f"  Backing up {dest} → {backup}", quiet=ctx.opts.quiet)
+    try:
+        shutil.move(str(dest), str(backup))
+    except (OSError, shutil.Error):
+        ctx.reporter.skip(skip_label, "reseed backup failed")
+        return ""
+    cli_common.qprint(f"  Backing up {dest} → {backup}", quiet=ctx.opts.quiet)
 
     try:
         shutil.copy(seed, dest)
     except OSError:
         ctx.reporter.skip(skip_label, "copy failed")
-        if needs_backup:
-            try:
-                shutil.move(str(backup), str(dest))
-            except (OSError, shutil.Error):
-                ctx.reporter.skip(
-                    skip_label,
-                    f"could not restore {dest} from {backup} after failed "
-                    f"reseed — {dest.name} is missing; restore manually",
-                )
+        try:
+            shutil.move(str(backup), str(dest))
+        except (OSError, shutil.Error):
+            ctx.reporter.skip(
+                skip_label,
+                f"could not restore {dest} from {backup} after failed "
+                f"reseed — {dest.name} is missing; restore manually",
+            )
         return ""
 
-    ctx.manifest.record_copy(dest)
     cli_common.qprint(
         PALETTE.ok(f"  reseeded {ctx.display(dest)} (from {seed.name})"),
         quiet=ctx.opts.quiet,
@@ -2406,10 +2114,8 @@ def _reseed_file(
 class ManagedService:
     """One systemd --user service this installer enables/disables/tracks.
 
-    ``name`` feeds ``uninstall_state.service_key("systemd", name)`` for baseline and
-    ledger lookups; ``unit`` is the literal systemctl unit name used in
-    every systemctl-facing command. These are deliberately two different
-    strings, not one — see the uninstall preflight/execute call sites below.
+    ``name`` labels the service in output; ``unit`` is the literal systemctl
+    unit name used in every systemctl-facing command.
     """
 
     name: str
@@ -2419,74 +2125,6 @@ class ManagedService:
 MANAGED_SERVICES = [
     ManagedService(name="watchcommit", unit="watchcommit.service"),
 ]
-
-
-def _probe_systemctl_word(word: str, cmd: list[str]) -> bool | None:
-    """Run a ``systemctl --user is-<x>``-style probe by matching its stdout word.
-
-    Exit code alone can't distinguish "answered no" from "couldn't run" —
-    ``systemctl --user is-enabled`` exits non-zero for a genuinely disabled
-    unit too. True/False for a real answer; None (unavailable/unanswerable)
-    only when there's no recognizable word at all.
-    """
-    if not have("systemctl"):
-        return None
-    text = run_command(cmd, capture=True).stdout.strip()
-    if text == word:
-        return True
-    if text:
-        return False
-    return None
-
-
-def _probe_linger(user: str) -> bool | None:
-    if not have("loginctl") or not user:
-        return None
-    text = run_command(
-        ["loginctl", "show-user", user, "--property=Linger"], capture=True
-    ).stdout.strip()
-    if text == "Linger=yes":
-        return True
-    if text == "Linger=no":
-        return False
-    return None
-
-
-def _capture_live_service(ctx: Context, service: ManagedService) -> dict[str, object]:
-    """Fresh is-enabled/is-active/linger probe, for capture or classification."""
-    enabled = _probe_systemctl_word(
-        "enabled", ["systemctl", "--user", "is-enabled", service.unit]
-    )
-    active = _probe_systemctl_word(
-        "active", ["systemctl", "--user", "is-active", service.unit]
-    )
-    linger = _probe_linger(_current_user())
-    return uninstall_state.build_service_record(
-        enabled=enabled, active=active, linger=linger
-    )
-
-
-def capture_service_baseline(ctx: Context) -> None:
-    """Capture every managed service's service/linger state, immediately
-    before :func:`enable_managed_services` runs — capturing any later would
-    record the post-install enabled state as baseline and uninstall would
-    never disable anything.
-    """
-    if (
-        not ctx.is_linux
-        or ctx.opts.dry_run
-        or ctx.opts.profile == "work"
-        or ctx.uninstall_baseline is None
-    ):
-        return
-    stamp = datetime.now().astimezone().isoformat(timespec="seconds")
-    layer = {
-        uninstall_state.service_key("systemd", service.name): _capture_live_service(
-            ctx, service
-        )
-        for service in MANAGED_SERVICES
-    }
-    ctx.uninstall_baseline.add_layer(stamp, layer)
 
 
 def _enable_service(ctx: Context, service: ManagedService) -> None:
@@ -2551,28 +2189,6 @@ def _global_git_hooks_path() -> str | None:
 def _managed_git_hooks_path(ctx: Context) -> str:
     """The value :func:`install_global_git_hooks_path` sets/expects."""
     return str(ctx.dotfiles / "githooks-global")
-
-
-def capture_git_hooks_path_baseline(ctx: Context) -> None:
-    """Capture the pre-existing global ``core.hooksPath``, immediately
-    before :func:`install_global_git_hooks_path` runs -- capturing any later
-    would record dotfiles' own already-set value as if it were the original,
-    which would make uninstall "restore" dotfiles' own path instead of the
-    true pre-dotfiles value. ``Baseline.add_layer``'s own is-unrecorded rule
-    already makes this capture-once by construction: a second install run
-    finds the key already recorded in layer 1 and skips it, the same way
-    :func:`capture_service_baseline` relies on for services -- a scalar
-    config value needs no extra guard beyond that.
-    """
-    if ctx.opts.dry_run or ctx.opts.profile == "work" or ctx.uninstall_baseline is None:
-        return
-    stamp = datetime.now().astimezone().isoformat(timespec="seconds")
-    layer = {
-        uninstall_state.gitconfig_key(
-            GLOBAL_GIT_HOOKS_PATH_KEY
-        ): uninstall_state.build_gitconfig_record(_global_git_hooks_path())
-    }
-    ctx.uninstall_baseline.add_layer(stamp, layer)
 
 
 def install_global_git_hooks_path(ctx: Context) -> None:
@@ -2696,7 +2312,6 @@ def install_vim_plug(ctx: Context) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
     url = "https://raw.githubusercontent.com/junegunn/vim-plug/master/plug.vim"
     if run_command(["curl", "-fLo", str(target), "--create-dirs", url]).ok:
-        ctx.manifest.record_copy(target)
         cli_common.qprint(
             "  Run :PlugInstall inside vim to install plugins", quiet=ctx.opts.quiet
         )
@@ -2724,9 +2339,8 @@ def neovim_runtime_ok() -> bool:
     """Whether the Neovim binary on PATH can actually resolve its Lua runtime.
 
     A binary installed without its accompanying share/nvim/runtime tree
-    (this repo's own incident: the tree got swept by ``--wipe`` because it
-    was nested inside ``~/.local/share/nvim`` — see the warning on
-    :func:`_wipe_neovim_dirs`) starts but can't require ``vim.uri``. This is
+    (this repo's own incident: the tree was nested inside
+    ``~/.local/share/nvim`` and got swept along with Neovim's state) starts but can't require ``vim.uri``. This is
     the cheapest way to catch that before ``Lazy! sync`` dumps a confusing
     Lua traceback.
 
@@ -2820,152 +2434,13 @@ def bootstrap_neovim(ctx: Context) -> None:
         )
 
 
-# ── uninstall baseline capture ──────────────────────────────────────────────
-
-
-def _is_state_dir_or_its_ancestor(path: Path, ctx: Context) -> bool:
-    """Whether ``path`` is the state directory itself, or one of its own ancestors.
-
-    The state directory holds this feature's own ``baseline.json``/
-    ``history.jsonl``/``uninstall.jsonl``/lock — its removal (and any of
-    its ancestors that become empty as a result) is entirely
-    ``_finalize_uninstall_state``'s job, run *after* the generic directory
-    phase. Letting the generic phase track and act on these paths would
-    make it try to rmdir them while they (or the state directory nested
-    inside them) still hold files that haven't been cleared yet — an
-    unbreakable "not empty" that would permanently block a clean uninstall.
-    """
-    return path == ctx.state_dir or path in ctx.state_dir.parents
-
-
-def _uninstall_owned_destinations(
-    ctx: Context, specs: Sequence[LinkSpec]
-) -> list[Path]:
-    """Every links.toml/seed destination this run's options make applicable.
-
-    These are the only categories whose ``file:``/``symlink:`` keys can ever
-    need content restored (rc files are handled separately) — see
-    :func:`capture_uninstall_baseline`'s blob-writing rule.
-    """
-    destinations: list[Path] = []
-    for spec in specs:
-        if link_applies(spec, ctx):
-            destinations.append(expand_dest(spec.dest, ctx.home))
-    return destinations
-
-
-def capture_uninstall_baseline(ctx: Context, specs: Sequence[LinkSpec]) -> None:
-    """Capture this run's uninstall baseline layer before any install step runs.
-
-    Linux/WSL and Fedora only (Implementation Sequence step 6 — this feature
-    does not apply on macOS) and a no-op under ``--dry-run`` (step 1: a
-    dry-run install writes no ``baseline.json`` and creates no immutable
-    first layer). Must run before ``install_linux_packages`` — ``_install_uv``
-    and the oh-my-posh installer both run inside it, earlier than
-    those steps, and can mutate rc files themselves.
-    """
-    if not ctx.is_linux or ctx.opts.dry_run:
-        return
-
-    state_dir = ctx.state_dir
-    baseline = uninstall_state.load_baseline(state_dir) or uninstall_state.Baseline()
-    records: dict[str, dict[str, object]] = {}
-    seen_dirs: set[Path] = set()
-
-    def _track_ancestors(path: Path) -> None:
-        for ancestor in uninstall_state.ancestor_directories(path, ctx.home):
-            if ancestor in seen_dirs or _is_state_dir_or_its_ancestor(ancestor, ctx):
-                continue
-            seen_dirs.add(ancestor)
-            records[uninstall_state.directory_key(ancestor)] = (
-                uninstall_state.capture_directory(ancestor)
-            )
-
-    for rc_name in uninstall_state.RC_FILENAMES:
-        rc_path = ctx.home / rc_name
-        records[uninstall_state.file_key(rc_path)] = uninstall_state.capture_file(
-            rc_path, blob_dir=state_dir
-        )
-
-    for dest in _uninstall_owned_destinations(ctx, specs):
-        records[uninstall_state.file_key(dest)] = uninstall_state.capture_file(
-            dest, blob_dir=state_dir
-        )
-        records[uninstall_state.symlink_key(dest)] = uninstall_state.capture_symlink(
-            dest
-        )
-        bak = dest.with_name(dest.name + ".bak")
-        records[uninstall_state.file_key(bak)] = uninstall_state.capture_file(bak)
-        _track_ancestors(dest)
-
-    for path in (
-        ctx.home / ".local" / "bin" / "uv",
-        ctx.home / ".local" / "bin" / "oh-my-posh",
-        ctx.home / ".vim" / "autoload" / "plug.vim",
-    ):
-        records[uninstall_state.file_key(path)] = uninstall_state.capture_file(path)
-        _track_ancestors(path)
-
-    vscode_user_dir = _vscode_wsl_user_dir()
-    if vscode_user_dir is not None:
-        for name in ("settings.json", "keybindings.json"):
-            path = vscode_user_dir / name
-            bak = path.with_name(path.name + ".bak")
-            for guarded_path in (path, bak):
-                record = uninstall_state.capture_file(guarded_path)
-                record["needs_vscode_guard"] = True
-                records[uninstall_state.file_key(guarded_path)] = record
-
-    records[uninstall_state.file_key(ctx.profile_marker)] = (
-        uninstall_state.capture_file(ctx.profile_marker)
-    )
-    _track_ancestors(ctx.profile_marker)
-
-    for path in (
-        ctx.home / ".local" / "bin" / "bat",
-        ctx.home / ".local" / "bin" / "fd",
-    ):
-        records[uninstall_state.symlink_key(path)] = uninstall_state.capture_symlink(
-            path
-        )
-        _track_ancestors(path)
-
-    font_dir = ctx.home / ".local" / "share" / "fonts" / "JetBrainsMonoNerdFont"
-    records[uninstall_state.directory_key(font_dir)] = (
-        uninstall_state.capture_tree_manifest(font_dir)
-    )
-    _track_ancestors(font_dir)
-
-    neovim_prefix = ctx.home / ".local" / "opt" / "neovim"
-    records[uninstall_state.directory_key(neovim_prefix)] = (
-        uninstall_state.capture_tree_manifest(neovim_prefix)
-    )
-    _track_ancestors(neovim_prefix)
-
-    for parts in uninstall_state.SHARED_NEOVIM_DIRS:
-        shared_dir = ctx.home.joinpath(*parts)
-        records[uninstall_state.directory_key(shared_dir)] = (
-            uninstall_state.capture_directory(shared_dir)
-        )
-
-    records[uninstall_state.runtime_key(ctx.home / ".nvm")] = (
-        uninstall_state.capture_runtime_nvm(ctx.home)
-    )
-
-    stamp = datetime.now().astimezone().isoformat(timespec="seconds")
-    baseline.add_layer(stamp, records)
-    uninstall_state.save_baseline(state_dir, baseline)
-    ctx.uninstall_baseline = baseline
-
-
 # ── profile marker ────────────────────────────────────────────────────────────
 
 
 def write_profile_marker(ctx: Context) -> None:
     """Mark this machine as work-provisioned, so later plain runs are guarded.
 
-    Recorded as a copied file so a rollback removes it, resetting the guard
-    along with everything else that run put in place.
+    Delete the marker by hand to reprovision the machine as personal.
     """
     if ctx.opts.profile != "work" or ctx.profile_marker.is_file():
         return
@@ -2976,7 +2451,6 @@ def write_profile_marker(ctx: Context) -> None:
         return
     ctx.profile_marker.parent.mkdir(parents=True, exist_ok=True)
     ctx.profile_marker.write_text("work\n")
-    ctx.manifest.record_copy(ctx.profile_marker)
 
 
 def work_guard_blocks(ctx: Context) -> bool:
@@ -2987,371 +2461,6 @@ def work_guard_blocks(ctx: Context) -> bool:
         return ctx.profile_marker.read_text().strip() == "work"
     except OSError:
         return False
-
-
-# ── rollback ──────────────────────────────────────────────────────────────────
-
-
-def _uninstall_state_paths(state_dir: Path) -> list[Path]:
-    """This feature's own state files, if present — never anything else.
-
-    Snapshot naming is pinned (``baseline.json`` plus
-    ``baseline-snapshot-<sha256>.blob``, flat in the state directory), so a
-    glob is always exactly correct here — regardless of whether
-    ``baseline.json`` itself is missing, empty, or unparseable at rollback
-    time. Never includes ``history.jsonl``, the profile marker, or anything
-    else this feature doesn't own.
-    """
-    if not state_dir.is_dir():
-        return []
-    paths = [uninstall_state.baseline_path(state_dir)]
-    paths.extend(sorted(state_dir.glob("baseline-snapshot-*.blob")))
-    paths.append(state_dir / "uninstall.lock")
-    paths.append(state_dir / "uninstall.jsonl")
-    return paths
-
-
-def _delete_uninstall_state(ctx: Context) -> None:
-    """Delete this feature's own state files during a real (non-dry-run) rollback."""
-    for path in _uninstall_state_paths(ctx.state_dir):
-        path.unlink(missing_ok=True)
-
-
-def do_rollback(ctx: Context) -> int:
-    """Reverse every file mutation recorded across every past run.
-
-    Walks the history newest-to-oldest so a path mutated by several runs
-    ends up back at its oldest recorded state (the original pre-dotfiles
-    file, not an intermediate one). Nothing here aborts: anything that
-    doesn't match what was recorded is reported and the walk continues.
-
-    Under ``--wipe``, backups are deleted instead of restored, and untracked
-    state the installer creates but never records in the manifest (Neovim's
-    XDG state dirs, every Linux systemd unit in ``MANAGED_SERVICES``) is
-    swept too — even when no manifest exists at all, e.g. a second
-    ``--wipe`` run after the first already consumed it.
-
-    Returns:
-        Exit status — 1 if any step was skipped, else 0.
-    """
-    skips = Reporter()
-    swept = False
-
-    if ctx.opts.wipe:
-        swept = _wipe_managed_services(ctx, skips) or swept
-        swept = _wipe_neovim_dirs(ctx, skips) or swept
-
-    manifest = ctx.manifest
-    if not manifest.path.is_file():
-        if swept:
-            cli_common.qprint(
-                PALETTE.header(
-                    "Wipe swept untracked state — no recorded history to reverse."
-                ),
-                quiet=ctx.opts.quiet,
-            )
-            return _report_skips_and_exit(skips)
-        print(
-            PALETTE.error(f"no manifest at {manifest.path} — nothing to roll back"),
-            file=sys.stderr,
-        )
-        return 1
-
-    entries = manifest.entries()
-    run_count = sum(1 for entry in entries if entry.get("kind") == "run")
-    verb = "Would roll back" if ctx.opts.dry_run else "Rolling back"
-    header_msg = f"==> {verb} {run_count} recorded run(s) from {manifest.path}"
-    if ctx.opts.wipe:
-        header_msg += (
-            " — wipe mode: original configs discarded, not restored; "
-            "untracked Neovim/managed-service state swept"
-        )
-    _header(header_msg, quiet=ctx.opts.quiet)
-
-    # Which backup paths this pass has already restored (or, under --wipe,
-    # deleted). An older duplicate file-backed-up entry for the same path
-    # (recorded across an earlier backup/rollback/reinstall cycle) is then
-    # recognized as already handled rather than misreported as a missing
-    # backup.
-    restored: set[Path] = set()
-    # Which dest paths a file-backed-up entry has already restored (non-wipe
-    # path only), processed newest-to-oldest in this same pass. Lets a plain
-    # file-copied entry for the same dest — e.g. the original bootstrap copy
-    # that predates any --reseed of it — recognize its target was already
-    # correctly restored by a later (already-processed) entry, instead of
-    # unconditionally deleting it a second time.
-    restored_dests: set[Path] = set()
-
-    for entry in reversed(entries):
-        match entry.get("kind"):
-            case "symlink-created":
-                _rollback_symlink(ctx, entry, skips)
-            case "file-copied":
-                _rollback_copy(ctx, entry, restored_dests)
-            case "file-backed-up":
-                _rollback_backup(ctx, entry, skips, restored, restored_dests)
-            case "package-installed":
-                cli_common.qprint(
-                    f"  package left installed (profile-independent): "
-                    f"{entry.get('name', '')}",
-                    quiet=ctx.opts.quiet,
-                )
-            case "run":
-                cli_common.qprint(
-                    f"  (run was: {entry.get('timestamp', '')}, "
-                    f"profile: {entry.get('profile', '')})",
-                    quiet=ctx.opts.quiet,
-                )
-
-    if ctx.opts.dry_run:
-        if ctx.opts.wipe:
-            excluded = {manifest.path, *_uninstall_state_paths(ctx.state_dir)}
-            remaining = (
-                [p for p in ctx.state_dir.iterdir() if p not in excluded]
-                if ctx.state_dir.is_dir()
-                else []
-            )
-            if not remaining:
-                _preview(
-                    f"would remove empty state directory {ctx.state_dir}",
-                    quiet=ctx.opts.quiet,
-                )
-        print(
-            "Dry run complete — nothing was changed. "
-            "Re-run without --dry-run to roll back for real."
-        )
-    else:
-        manifest.path.unlink(missing_ok=True)
-        _delete_uninstall_state(ctx)
-        if (
-            ctx.opts.wipe
-            and ctx.state_dir.is_dir()
-            and not any(ctx.state_dir.iterdir())
-        ):
-            ctx.state_dir.rmdir()
-        msg = (
-            "Rollback complete — configuration wiped to a blank slate."
-            if ctx.opts.wipe
-            else "Rollback complete. Re-run ./install.sh with the intended profile."
-        )
-        print(PALETTE.header(msg))
-
-    return _report_skips_and_exit(skips)
-
-
-def _report_skips_and_exit(skips: Reporter) -> int:
-    """Print the rollback skip tally, if any, and return the matching exit code."""
-    if skips.skipped:
-        print(
-            PALETTE.warn(
-                f"⚠ {len(skips.skipped)} rollback step(s) did not apply cleanly "
-                "(see SKIPPED lines above)"
-            )
-        )
-        return 1
-    return 0
-
-
-def _wipe_service(ctx: Context, skips: Reporter, service: ManagedService) -> bool:
-    """Disable+stop one managed Linux systemd --user unit, under --wipe.
-
-    Gated on live filesystem state, not manifest entries — simpler than
-    scanning history, and it's what makes this work even when no manifest
-    exists at all.
-
-    Returns:
-        Whether the unit symlink existed at the start — that's what
-        "swept something" means here, true regardless of whether the probe
-        or the disable call then succeed.
-    """
-    if not (ctx.opts.wipe and ctx.is_linux):
-        return False
-    unit_path = ctx.home / ".config" / "systemd" / "user" / service.unit
-    if not unit_path.is_symlink():
-        return False
-
-    if (
-        not have("systemctl")
-        or not run_command(["systemctl", "--user", "show-environment"], capture=True).ok
-    ):
-        skips.note(
-            f"{unit_path} exists but systemd --user is unavailable — "
-            f"could not disable the {service.name} service"
-        )
-        return True
-
-    if ctx.opts.dry_run:
-        _preview(
-            f"would disable+stop the {service.name} systemd user service (wipe)",
-            quiet=ctx.opts.quiet,
-        )
-        return True
-
-    if run_command(["systemctl", "--user", "disable", "--now", service.unit]).ok:
-        cli_common.qprint(
-            f"  disabled+stopped {service.name} systemd user service",
-            quiet=ctx.opts.quiet,
-        )
-    else:
-        skips.note(f"could not disable+stop the {service.name} systemd user service")
-    return True
-
-
-def _wipe_managed_services(ctx: Context, skips: Reporter) -> bool:
-    """Disable+stop every managed Linux systemd --user unit, under --wipe."""
-    swept = False
-    for service in MANAGED_SERVICES:
-        swept = _wipe_service(ctx, skips, service) or swept
-    return swept
-
-
-def _wipe_neovim_dirs(ctx: Context, skips: Reporter) -> bool:
-    """Sweep Neovim's untracked XDG state directories, under --wipe.
-
-    WARNING: these are Neovim's own data/state/cache dirs (where lazy.nvim
-    installs plugins, shada, swap files live) — NOT the same thing as
-    Neovim's *vendor* runtime tree (share/nvim/runtime: vim.uri, syntax.vim,
-    spellfiles). A self-contained Neovim install must never place that tree
-    inside ~/.local/share/nvim, since this function `shutil.rmtree`s that
-    whole directory. This confusion caused a real incident: a Neovim binary
-    installed with its runtime nested here got wiped, leaving a binary that
-    couldn't resolve `require('vim.uri')`. See _install_neovim_fallback,
-    which installs into ~/.local/opt/neovim instead — outside this sweep's
-    reach.
-
-    Returns:
-        Whether any of the three currently exist — "swept something" is
-        based on pre-sweep state, not on whether removal (or its preview)
-        then succeeds.
-    """
-    if not ctx.opts.wipe:
-        return False
-    dirs = (
-        ctx.home / ".local" / "share" / "nvim",
-        ctx.home / ".local" / "state" / "nvim",
-        ctx.home / ".cache" / "nvim",
-    )
-    found = False
-    for path in dirs:
-        if not path.exists():
-            continue
-        found = True
-        if ctx.opts.dry_run:
-            _preview(f"would remove {path} (wipe)", quiet=ctx.opts.quiet)
-            continue
-        try:
-            shutil.rmtree(path)
-        except OSError as exc:
-            skips.note(f"could not remove {path}: {exc}")
-            continue
-        cli_common.qprint(f"  removed {path}", quiet=ctx.opts.quiet)
-    return found
-
-
-def _rollback_symlink(ctx: Context, entry: dict[str, object], skips: Reporter) -> None:
-    """Undo one ``symlink-created`` entry, unless something else claimed the path."""
-    dest = Path(str(entry.get("dest", "")))
-    recorded_src = str(entry.get("src", ""))
-    if not dest.is_symlink():
-        return
-    current = os.readlink(dest)
-    if recorded_src and current != recorded_src:
-        skips.note(
-            f"symlink {dest} now points to {current}, not {recorded_src} — "
-            "something else has claimed this path, leaving it alone"
-        )
-        return
-    if ctx.opts.dry_run:
-        _preview(f"would remove symlink {dest}", quiet=ctx.opts.quiet)
-        return
-    try:
-        dest.unlink()
-    except OSError as exc:
-        skips.note(f"could not remove symlink {dest}: {exc}")
-        return
-    cli_common.qprint(f"  removed symlink {dest}", quiet=ctx.opts.quiet)
-
-
-def _rollback_copy(
-    ctx: Context, entry: dict[str, object], restored_dests: set[Path]
-) -> None:
-    """Undo one ``file-copied`` entry.
-
-    Skipped when ``dest`` is in ``restored_dests``: a newer (already
-    processed, since this walk runs newest-to-oldest) ``file-backed-up``
-    entry for the same path already correctly restored it this pass, so
-    unlinking here would delete that restored original rather than a
-    dotfiles-managed copy — see ``do_rollback``'s comment on
-    ``restored_dests``.
-    """
-    dest = Path(str(entry.get("dest", "")))
-    if dest in restored_dests:
-        cli_common.qprint(
-            f"  {dest} left in place (already restored by a later entry)",
-            quiet=ctx.opts.quiet,
-        )
-        return
-    if not dest.is_file():
-        return
-    if ctx.opts.dry_run:
-        _preview(f"would remove {dest}", quiet=ctx.opts.quiet)
-        return
-    dest.unlink()
-    cli_common.qprint(f"  removed {dest}", quiet=ctx.opts.quiet)
-
-
-def _rollback_backup(
-    ctx: Context,
-    entry: dict[str, object],
-    skips: Reporter,
-    restored: set[Path],
-    restored_dests: set[Path],
-) -> None:
-    """Restore one ``file-backed-up`` entry from its ``.bak`` path.
-
-    Under --wipe, the backup is deleted instead of restored — the original
-    pre-dotfiles file is discarded, not brought back.
-    """
-    dest = Path(str(entry.get("dest", "")))
-    backup = Path(str(entry.get("backup", "")))
-    if backup.exists():
-        if ctx.opts.dry_run:
-            if ctx.opts.wipe:
-                _preview(
-                    f"would delete backup {backup} (wipe — {dest} will not be restored)",
-                    quiet=ctx.opts.quiet,
-                )
-            else:
-                _preview(f"would restore {dest} from {backup}", quiet=ctx.opts.quiet)
-            return
-        if ctx.opts.wipe:
-            try:
-                backup.unlink()
-            except OSError as exc:
-                skips.note(f"could not delete backup {backup}: {exc}")
-                return
-            cli_common.qprint(
-                f"  deleted backup {backup} — original {dest} not restored (wipe)",
-                quiet=ctx.opts.quiet,
-            )
-            restored.add(backup)
-            return
-        try:
-            shutil.move(str(backup), str(dest))
-        except (OSError, shutil.Error) as exc:
-            skips.note(f"could not restore {dest} from {backup}: {exc}")
-            return
-        cli_common.qprint(f"  restored {dest} from {backup}", quiet=ctx.opts.quiet)
-        restored.add(backup)
-        restored_dests.add(dest)
-        return
-    if backup not in restored:
-        wording = (
-            "already wiped, or removed outside install.sh"
-            if ctx.opts.wipe
-            else "already restored, or removed outside install.sh"
-        )
-        skips.note(f"backup {backup} for {dest} not found — {wording}")
 
 
 # ── summary ───────────────────────────────────────────────────────────────────
@@ -3393,10 +2502,6 @@ def print_summary(
     if dry:
         print("  dry run — nothing was changed; re-run without --dry-run to apply")
     else:
-        print(
-            f"  rollback available: ./install.sh --rollback "
-            f"(history: {ctx.manifest.path})"
-        )
         if ctx.opts.adopt:
             print(
                 "  adopted repo seeds are unstaged changes — commit them before rerunning"
@@ -3421,1071 +2526,6 @@ def print_summary(
         )
     if ctx.is_linux:
         print("  - Restart your shell to pick up the new config")
-
-
-# ── uninstall preflight and CLI ─────────────────────────────────────────────
-
-
-def _tree_manifest_directories(ctx: Context) -> set[Path]:
-    """Directories tracked as full tree manifests, not plain directory: keys."""
-    return {
-        ctx.home / ".local" / "share" / "fonts" / "JetBrainsMonoNerdFont",
-        ctx.home / ".local" / "opt" / "neovim",
-    }
-
-
-def _recapture_live_value(ctx: Context, key: str) -> dict[str, object]:
-    """Fresh, read-only live value for one *already-recorded* ownership key.
-
-    Dispatches purely on the key itself — deliberately never re-derives
-    "is this destination applicable" from links.toml + the current
-    invocation's ``--harness`` selection. ``--uninstall`` is standalone
-    (``parse_args`` rejects ``--harness`` alongside it), so at uninstall
-    time ``ctx.opts.harnesses`` is always empty; re-deriving applicability
-    from it would make every harness-gated links.toml entry (``~/.claude/
-    CLAUDE.md``, its commands, the copy-once seed files, ...) silently
-    invisible to preflight — the real bug this replaced (caught via a real
-    container run, not the fast unit-test suite, since every fast test
-    happened to capture and recapture with the same harness selection).
-    The baseline itself is the only source of truth for what was ever
-    installer-tracked; this function only ever answers "what's live at
-    this exact key's path right now."
-    """
-    type_, path_str = key.split(":", 1)
-    path = Path(path_str)
-    if type_ == "file":
-        return uninstall_state.capture_file(path)
-    if type_ == "symlink":
-        return uninstall_state.capture_symlink(path)
-    if type_ == "directory":
-        if path in _tree_manifest_directories(ctx):
-            return uninstall_state.capture_tree_manifest(path)
-        return uninstall_state.capture_directory(path)
-    if type_ == "runtime":
-        return uninstall_state.capture_runtime_nvm(path.parent)
-    return {"state": uninstall_state.STATE_UNKNOWN}
-
-
-def _recapture_uninstall_live_state(
-    ctx: Context, baseline: uninstall_state.Baseline
-) -> dict[str, dict[str, object]]:
-    """Re-capture every tracked ownership key's *current* value, read-only.
-
-    Driven entirely by ``baseline.all_keys()`` — see
-    :func:`_recapture_live_value`'s docstring for why that's load-bearing,
-    not incidental. Never writes a blob or persists anything; this only
-    builds the "live" half of a preflight comparison.
-    """
-    return {
-        key: _recapture_live_value(ctx, key)
-        for key in baseline.all_keys()
-        if uninstall_state.key_type(key) not in ("service", "gitconfig")
-    }
-
-
-def _apply_rc_file_reclassification(
-    ctx: Context,
-    baseline: uninstall_state.Baseline,
-    report: dict[str, uninstall_state.Classification],
-) -> None:
-    """Override the generic result for each rc file with the append-aware rule."""
-    for rc_name in uninstall_state.RC_FILENAMES:
-        rc_path = ctx.home / rc_name
-        key = uninstall_state.file_key(rc_path)
-        recorded = baseline.value_for(key)
-        if recorded is None or recorded.get("state") != uninstall_state.STATE_PRESENT:
-            continue
-        blob_digest = recorded.get("blob")
-        baseline_content = (
-            uninstall_state.read_blob(ctx.state_dir, str(blob_digest))
-            if isinstance(blob_digest, str)
-            else None
-        )
-        try:
-            live_content: bytes | None = rc_path.read_bytes()
-        except OSError:
-            live_content = None
-        override = uninstall_state.reclassify_rc_file(
-            recorded, baseline_content, live_content
-        )
-        if override is not None:
-            report[key] = override
-
-
-def _apply_symlink_pair_reclassification(
-    baseline: uninstall_state.Baseline,
-    live: dict[str, dict[str, object]],
-    report: dict[str, uninstall_state.Classification],
-) -> None:
-    """Override the generic per-key results for each backed-up-then-symlinked pair.
-
-    Candidate paths come from the report's own keys (i.e. the baseline),
-    never re-derived from links.toml — same reasoning as
-    :func:`_recapture_live_value`.
-    """
-    file_paths = {
-        Path(k.split(":", 1)[1])
-        for k in report
-        if uninstall_state.key_type(k) == "file"
-    }
-    symlink_paths = {
-        Path(k.split(":", 1)[1])
-        for k in report
-        if uninstall_state.key_type(k) == "symlink"
-    }
-    for path in file_paths & symlink_paths:
-        file_key = uninstall_state.file_key(path)
-        symlink_key = uninstall_state.symlink_key(path)
-        override = uninstall_state.reclassify_symlink_destination_pair(
-            baseline.value_for(file_key),
-            live.get(file_key, {"state": uninstall_state.STATE_UNKNOWN}),
-            baseline.value_for(symlink_key),
-            live.get(symlink_key, {"state": uninstall_state.STATE_UNKNOWN}),
-        )
-        if override is not None:
-            report[file_key], report[symlink_key] = override
-
-
-def build_preflight_report(
-    ctx: Context,
-) -> dict[str, uninstall_state.Classification] | None:
-    """Classify every tracked ownership key, or None if there's no baseline."""
-    baseline = uninstall_state.load_baseline(ctx.state_dir)
-    if baseline is None:
-        return None
-    live = _recapture_uninstall_live_state(ctx, baseline)
-    report: dict[str, uninstall_state.Classification] = {}
-    for key in sorted(baseline.all_keys()):
-        # service:/gitconfig: keys use their own dedicated classifier (their
-        # record shapes don't fit the tri-state present/absent model the
-        # generic classifier expects — gitconfig's "owned" case in
-        # particular needs to compare live against a *managed value*, which
-        # classify_ownership_key has no parameter for).
-        if uninstall_state.key_type(key) in ("service", "gitconfig"):
-            continue
-        recorded = baseline.value_for(key)
-        live_value = live.get(key, {"state": uninstall_state.STATE_UNKNOWN})
-        report[key] = uninstall_state.classify_ownership_key(key, recorded, live_value)
-
-    _apply_rc_file_reclassification(ctx, baseline, report)
-    _apply_symlink_pair_reclassification(baseline, live, report)
-
-    for service in MANAGED_SERVICES:
-        service_key = uninstall_state.service_key("systemd", service.name)
-        if service_key in baseline.all_keys():
-            report[service_key] = uninstall_state.classify_service(
-                baseline.value_for(service_key), _capture_live_service(ctx, service)
-            )
-
-    hooks_key = uninstall_state.gitconfig_key(GLOBAL_GIT_HOOKS_PATH_KEY)
-    if hooks_key in baseline.all_keys():
-        report[hooks_key] = uninstall_state.classify_gitconfig(
-            baseline.value_for(hooks_key),
-            uninstall_state.build_gitconfig_record(_global_git_hooks_path()),
-            _managed_git_hooks_path(ctx),
-        )
-    return report
-
-
-def build_package_preflight(
-    ctx: Context,
-) -> list[uninstall_state.PackageClassification] | None:
-    """Classify every requested/introduced package, or None if there's no baseline."""
-    baseline = uninstall_state.load_baseline(ctx.state_dir)
-    if baseline is None:
-        return None
-    return uninstall_state.classify_package_transactions(
-        baseline, live_package_snapshots(baseline)
-    )
-
-
-def _vscode_process_running() -> bool | None:
-    """Best-effort check whether native Windows VS Code (``Code.exe``) is
-    currently running, via ``tasklist.exe`` from WSL.
-
-    Matches the image name directly with a word-boundary regex, not a
-    substring of the "no tasks found" message — that informational string
-    is localized per-language on Windows, so substring matching on it
-    would be unreliable across locales.
-
-    Returns ``True`` if confirmed running, ``False`` if confirmed not
-    running, or ``None`` if ``tasklist.exe`` isn't found, the call times
-    out, or it errors — undetermined is distinct from confirmed-not-running
-    so callers can decide how to treat "couldn't check" for themselves.
-    """
-    try:
-        result = subprocess.run(
-            ["tasklist.exe", "/FI", "IMAGENAME eq Code.exe"],
-            capture_output=True,
-            text=True,
-            timeout=5,
-            check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    return bool(re.search(r"\bCode\.exe\b", result.stdout, re.IGNORECASE))
-
-
-def _vscode_guard_preflight_annotations(
-    ctx: Context, report: dict[str, uninstall_state.Classification]
-) -> dict[str, str]:
-    """Display-only: flag guarded VS Code keys headed for removal when
-    Windows VS Code is running or its status couldn't be verified.
-
-    Purely advisory — never touches the stored ``Classification`` objects
-    in ``report`` and never gates anything. The real gate is
-    ``execute_file_symlink_phase``'s own, independent, execution-time check
-    (see its call site for the TOCTOU rationale): this probe only keeps
-    ``--uninstall --dry-run`` from printing a removal it already knows won't
-    happen, it does not replace that later check.
-    """
-    baseline = uninstall_state.load_baseline(ctx.state_dir)
-    if baseline is None:
-        return {}
-    guarded_removals = [
-        key
-        for key, c in report.items()
-        if c.bucket == uninstall_state.BUCKET_OWNED
-        and c.action == uninstall_state.ACTION_REMOVE
-        and (baseline.value_for(key) or {}).get("needs_vscode_guard")
-    ]
-    if not guarded_removals:
-        return {}
-    if _vscode_process_running() is False:
-        return {}
-    note = (
-        "Windows VS Code is running (or could not be verified) — this will "
-        "land as unresolved, not removed"
-    )
-    return dict.fromkeys(guarded_removals, note)
-
-
-def _print_preflight_report(
-    report: dict[str, uninstall_state.Classification],
-    package_report: Sequence[uninstall_state.PackageClassification] = (),
-    quiet: bool = False,
-    guard_annotations: dict[str, str] | None = None,
-) -> None:
-    """Print the full uninstall preflight, grouped by bucket."""
-    guard_annotations = guard_annotations or {}
-    _header("==> Uninstall preflight", quiet=quiet)
-    for bucket in (
-        uninstall_state.BUCKET_OWNED,
-        uninstall_state.BUCKET_DRIFTED,
-        uninstall_state.BUCKET_UNRESOLVED,
-        uninstall_state.BUCKET_PRESERVED,
-    ):
-        keys = sorted(k for k, c in report.items() if c.bucket == bucket)
-        package_lines = [c for c in package_report if c.bucket == bucket]
-        if not keys and not package_lines:
-            continue
-        print(PALETTE.header(f"  {bucket} ({len(keys) + len(package_lines)}):"))
-        warn = bucket in (
-            uninstall_state.BUCKET_UNRESOLVED,
-            uninstall_state.BUCKET_DRIFTED,
-        )
-        for key in keys:
-            c = report[key]
-            action = f" [{c.action}]" if c.action else ""
-            line = f"    {key}{action} — {c.reason}"
-            line_warn = warn
-            if key in guard_annotations:
-                line += f" ({guard_annotations[key]})"
-                line_warn = True
-            print(PALETTE.warn(line) if line_warn else line)
-        for pc in sorted(package_lines, key=lambda c: c.key):
-            action = f" [{pc.action}]" if pc.action else ""
-            line = f"    {pc.key}{action} — {pc.reason}"
-            print(PALETTE.warn(line) if warn else line)
-
-
-def _read_confirmation_token() -> str:
-    """Read one line from stdin, stripping exactly one trailing LF/CRLF.
-
-    Surrounding spaces/tabs are deliberately left in place — the caller
-    compares for an exact ``"UNINSTALL"`` match, so ``" UNINSTALL"`` or an EOF
-    (empty string) both correctly fail to match.
-    """
-    line = sys.stdin.readline()
-    if line.endswith("\r\n"):
-        return line[:-2]
-    if line.endswith("\n"):
-        return line[:-1]
-    return line
-
-
-def _restore_target_still_occupied(dest: Path) -> bool:
-    return dest.exists() or dest.is_symlink()
-
-
-def _execute_restore(
-    ctx: Context, dest: Path, recorded: dict[str, object], *, expect_absent: bool
-) -> str:
-    """Restore ``dest``'s content from its recorded blob.
-
-    ``expect_absent`` is set only for the backed-up-then-symlinked pair
-    case, where the paired symlink was just removed in the prior phase —
-    if ``dest`` is unexpectedly occupied afterward, something else has
-    claimed the path and the restore aborts rather than overwriting it.
-    For a plain in-place restore (an appended-to rc file), ``dest`` is
-    expected to already exist and gets overwritten with the recorded
-    content directly.
-    """
-    digest = recorded.get("blob")
-    if not isinstance(digest, str):
-        return "unresolved: no blob recorded for restore"
-    content = uninstall_state.read_blob(ctx.state_dir, digest)
-    if content is None:
-        return "unresolved: recorded blob is missing or unreadable"
-    if expect_absent and _restore_target_still_occupied(dest):
-        return "unresolved: destination still occupied after symlink removal"
-    try:
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_bytes(content)
-    except OSError as exc:
-        return f"unresolved: restore failed ({exc})"
-    return "ok"
-
-
-def _execute_remove_symlink(path: Path) -> str:
-    if not path.is_symlink():
-        return "ok: already absent"
-    try:
-        path.unlink()
-    except OSError as exc:
-        return f"unresolved: could not remove symlink ({exc})"
-    return "ok"
-
-
-def _execute_remove_file(path: Path) -> str:
-    if not path.is_file() or path.is_symlink():
-        return "ok: already absent"
-    try:
-        path.unlink()
-    except OSError as exc:
-        return f"unresolved: could not remove file ({exc})"
-    return "ok"
-
-
-def _maybe_consume_bak(dest: Path, baseline: uninstall_state.Baseline) -> None:
-    """Delete ``dest``'s ``.bak`` once a clean restore succeeds, if it's
-    provably uninstall-owned — never touch a ``.bak`` this feature can't
-    prove it created.
-
-    Only ever called after :func:`_execute_restore` has already returned
-    ``"ok"`` — its authoritative source is the content blob, so a
-    qualifying ``.bak`` is now redundant leftover, not a second restore
-    source. See uninstall_state.reclassify_symlink_destination_pair's docstring and
-    Implementation Sequence step 4's ``.bak`` provenance rule.
-    """
-    bak = dest.with_name(dest.name + ".bak")
-    file_recorded = baseline.value_for(uninstall_state.file_key(dest))
-    bak_recorded = baseline.value_for(uninstall_state.file_key(bak))
-    if not (
-        file_recorded is not None
-        and file_recorded.get("state") == uninstall_state.STATE_PRESENT
-        and bak_recorded is not None
-        and bak_recorded.get("state") == uninstall_state.STATE_ABSENT
-    ):
-        return
-    try:
-        if bak.is_file() and not bak.is_symlink():
-            bak.unlink()
-    except OSError:
-        pass  # best-effort cleanup — never fails the restore itself
-
-
-def _other_enabled_user_units(exclude: frozenset[str]) -> list[str] | None:
-    """Every enabled systemd ``--user`` unit other than those in ``exclude``.
-
-    None if the listing probe itself failed/is unavailable — callers must
-    treat that as "can't prove it's safe," never as an empty list.
-    """
-    if not have("systemctl"):
-        return None
-    result = run_command(
-        ["systemctl", "--user", "list-unit-files", "--state=enabled", "--no-legend"],
-        capture=True,
-    )
-    if not result.ok:
-        return None
-    units = []
-    for line in result.stdout.splitlines():
-        parts = line.split()
-        if parts and parts[0] not in exclude:
-            units.append(parts[0])
-    return units
-
-
-def _execute_service_disable(service: ManagedService) -> str:
-    """Disable+stop one managed service's systemd --user unit.
-
-    Unit-level only — linger is a separate, machine-wide concern handled by
-    :func:`_reconcile_linger` outside the uninstall ledger (see
-    install-multi-service-depart-adopt-spec.md's Design decision: bundling
-    linger into a single service's outcome breaks once more than one
-    service can be uninstalled in the same run).
-    """
-    if not have("systemctl"):
-        return "unresolved: systemd --user unavailable"
-    if not run_command(["systemctl", "--user", "disable", "--now", service.unit]).ok:
-        return "unresolved: systemctl --user disable --now failed"
-    return "ok"
-
-
-def _reconcile_linger(ctx: Context, baseline: uninstall_state.Baseline) -> None:
-    """Best-effort, not ledger-tracked: restore linger once nothing managed
-    still needs it.
-
-    Runs unconditionally at the end of every :func:`execute_service_phase`
-    call. Eligibility is recomputed from live state every call (not from
-    "did this run's loop just disable something"), so a failed attempt
-    self-heals on a later ``--uninstall`` invocation with no persisted flag
-    needed. Never raises, never returns an outcome, never affects
-    ``do_uninstall``'s exit code — a failure here is advisory only, matching
-    the existing install-time ``loginctl enable-linger`` failure precedent
-    in :func:`_enable_service`.
-    """
-    if not ctx.is_linux:
-        return
-    eligible_off = frozenset(
-        service.unit
-        for service in MANAGED_SERVICES
-        if (
-            recorded := baseline.value_for(
-                uninstall_state.service_key("systemd", service.name)
-            )
-        )
-        is not None
-        and recorded.get("linger") is False
-        and _capture_live_service(ctx, service).get("enabled") is False
-    )
-    if not eligible_off:
-        return
-
-    others = _other_enabled_user_units(exclude=eligible_off)
-    if others is None:
-        cli_common.qprint(
-            "  note: could not check for other enabled systemd --user units — "
-            "linger left as-is",
-            quiet=ctx.opts.quiet,
-        )
-        return
-    if others:
-        cli_common.qprint(
-            "  note: linger left enabled — other systemd --user units depend "
-            f"on it ({', '.join(others)})",
-            quiet=ctx.opts.quiet,
-        )
-        return
-    if not run_command(
-        ["loginctl", "disable-linger", _current_user()], capture=True
-    ).ok:
-        cli_common.qprint(
-            "  note: loginctl disable-linger failed", quiet=ctx.opts.quiet
-        )
-
-
-def execute_service_phase(
-    ctx: Context,
-    baseline: uninstall_state.Baseline,
-    ledger: uninstall_state.UninstallLedger,
-) -> None:
-    """Disable+stop every owned managed service, then reconcile linger once."""
-    for service in MANAGED_SERVICES:
-        key = uninstall_state.service_key("systemd", service.name)
-        if key in ledger.completed_keys():
-            continue
-        recorded = baseline.value_for(key)
-        if recorded is None:
-            continue  # never captured (e.g. a work-profile install) — nothing to check
-        c = uninstall_state.classify_service(
-            recorded, _capture_live_service(ctx, service)
-        )
-        if c.bucket != uninstall_state.BUCKET_OWNED:
-            continue
-        ledger.record(
-            key,
-            c.action or uninstall_state.ACTION_DISABLE,
-            _execute_service_disable(service),
-        )
-
-    _reconcile_linger(ctx, baseline)
-
-
-def _execute_gitconfig_restore(recorded: dict[str, object]) -> str:
-    """Restore the global core.hooksPath value baseline recorded: unset if
-    it was absent before dotfiles set it, otherwise set it back."""
-    if recorded.get("state") == uninstall_state.STATE_ABSENT:
-        ok = run_command(
-            ["git", "config", "--global", "--unset", GLOBAL_GIT_HOOKS_PATH_KEY]
-        ).ok
-    else:
-        value = recorded.get("value")
-        ok = (
-            isinstance(value, str)
-            and run_command(
-                ["git", "config", "--global", GLOBAL_GIT_HOOKS_PATH_KEY, value]
-            ).ok
-        )
-    return "ok" if ok else "unresolved: git config --global restore failed"
-
-
-def execute_gitconfig_phase(
-    ctx: Context,
-    baseline: uninstall_state.Baseline,
-    ledger: uninstall_state.UninstallLedger,
-) -> None:
-    """Restore the pre-dotfiles global core.hooksPath value, if this
-    installer owns the current value."""
-    key = uninstall_state.gitconfig_key(GLOBAL_GIT_HOOKS_PATH_KEY)
-    if key in ledger.completed_keys():
-        return
-    recorded = baseline.value_for(key)
-    if recorded is None:
-        return  # never captured (e.g. a work-profile install) — nothing to check
-    live = uninstall_state.build_gitconfig_record(_global_git_hooks_path())
-    c = uninstall_state.classify_gitconfig(recorded, live, _managed_git_hooks_path(ctx))
-    if c.bucket != uninstall_state.BUCKET_OWNED:
-        return
-    ledger.record(
-        key,
-        c.action or uninstall_state.ACTION_RESTORE,
-        _execute_gitconfig_restore(recorded),
-    )
-
-
-_VSCODE_GUARD_UNRESOLVED_PREFIX = "unresolved [vscode-guard-blocked]:"
-
-
-def execute_file_symlink_phase(
-    ctx: Context,
-    baseline: uninstall_state.Baseline,
-    report: dict[str, uninstall_state.Classification],
-    ledger: uninstall_state.UninstallLedger,
-) -> None:
-    """Execute every owned ``file:``/``symlink:`` action, in pinned order.
-
-    Symlink removals run before same-path file restores — the identical
-    problem ``do_rollback``'s ``restored_dests`` ordering already solves —
-    so a paired restore never finds its own soon-to-be-removed symlink
-    still occupying the path.
-
-    A key whose ledger history shows it was blocked by the VS Code guard
-    at least once stays retryable across ``done``'s otherwise-permanent
-    exclusion — without this, a guard-blocked key would never be retried
-    even after VS Code closes, contradicting the guard's own "close it
-    first, then re-run --uninstall" message. Every other outcome (including a
-    non-guard failure on the same guarded key) keeps the ledger's normal
-    never-re-attempted contract.
-    """
-    done = ledger.completed_keys()
-    guard_retryable = ledger.keys_with_outcome_prefix(_VSCODE_GUARD_UNRESOLVED_PREFIX)
-    owned = {
-        key: c
-        for key, c in report.items()
-        if c.bucket == uninstall_state.BUCKET_OWNED
-        and uninstall_state.key_type(key) in ("file", "symlink")
-        and (key not in done or key in guard_retryable)
-    }
-
-    for key in sorted(owned):
-        c = owned[key]
-        if (
-            uninstall_state.key_type(key) != "symlink"
-            or c.action != uninstall_state.ACTION_REMOVE
-        ):
-            continue
-        path = Path(key.partition(":")[2])
-        ledger.record(key, c.action, _execute_remove_symlink(path))
-
-    vscode_running: bool | None = None
-    vscode_checked = False
-    for key in sorted(owned):
-        c = owned[key]
-        if uninstall_state.key_type(key) != "file":
-            continue
-        path = Path(key.partition(":")[2])
-        if c.action == uninstall_state.ACTION_REMOVE:
-            recorded = baseline.value_for(key) or {}
-            if recorded.get("needs_vscode_guard"):
-                if not vscode_checked:
-                    vscode_running = _vscode_process_running()
-                    vscode_checked = True
-                if vscode_running is not False:
-                    ledger.record(
-                        key,
-                        c.action,
-                        f"{_VSCODE_GUARD_UNRESOLVED_PREFIX} Windows VS Code "
-                        "is running (or could not be verified) — close it "
-                        "first, then re-run --uninstall",
-                    )
-                    continue
-            ledger.record(key, c.action, _execute_remove_file(path))
-            continue
-        recorded = baseline.value_for(key) or {}
-        paired_symlink = report.get(uninstall_state.symlink_key(path))
-        expect_absent = (
-            paired_symlink is not None
-            and paired_symlink.bucket == uninstall_state.BUCKET_OWNED
-            and paired_symlink.action == uninstall_state.ACTION_REMOVE
-        )
-        outcome = _execute_restore(ctx, path, recorded, expect_absent=expect_absent)
-        if outcome == "ok":
-            _maybe_consume_bak(path, baseline)
-        ledger.record(key, c.action or "restore", outcome)
-
-
-def _wholesale_removal_directories(ctx: Context) -> set[Path]:
-    """Directories removed wholesale (bypassing the empty-only rule) when owned.
-
-    The Neovim fallback prefix and Nerd Font directory (tree-manifest
-    artifacts) plus the three shared Neovim state/cache dirs — matching
-    Implementation Sequence step 4's named exceptions to the generic
-    empty-only ``directory:`` removal rule.
-    """
-    wholesale = {
-        ctx.home / ".local" / "share" / "fonts" / "JetBrainsMonoNerdFont",
-        ctx.home / ".local" / "opt" / "neovim",
-    }
-    wholesale.update(
-        ctx.home.joinpath(*parts) for parts in uninstall_state.SHARED_NEOVIM_DIRS
-    )
-    return wholesale
-
-
-def _execute_remove_directory(path: Path, *, wholesale: bool) -> str:
-    try:
-        if path.is_symlink() or not path.is_dir():
-            return "ok: already absent"
-        if wholesale:
-            shutil.rmtree(path)
-            return "ok"
-        if any(path.iterdir()):
-            return "unresolved: directory not empty"
-        path.rmdir()
-    except OSError as exc:
-        return f"unresolved: {exc}"
-    return "ok"
-
-
-def _remove_tree_manifest_directory(
-    baseline: uninstall_state.Baseline, path: Path
-) -> str:
-    """Remove a wholly installer-owned tree, but only if it is untouched.
-
-    The Nerd Font directory and the pinned Neovim prefix are the two trees
-    uninstall deletes outright rather than emptying, so they are the two
-    where a wholesale ``rmtree`` could destroy something the user added
-    after installing. Gated on the post-install manifest: an exact match is
-    the only proof that everything inside is the installer's own.
-    """
-    try:
-        if path.is_symlink() or not path.is_dir():
-            return "ok: already absent"
-    except OSError as exc:
-        return f"unresolved: {exc}"
-
-    try:
-        verdict = uninstall_state.remove_manifest_tree(baseline, path)
-    except OSError as exc:
-        return f"unresolved: {exc}"
-    if verdict == uninstall_state.TREE_MODIFIED:
-        return (
-            "unresolved: tree changed since install — something was added or "
-            "edited inside it, so it was left in place rather than removed "
-            "wholesale; remove it by hand if you are sure"
-        )
-    if verdict == uninstall_state.TREE_UNRECORDED:
-        return (
-            "unresolved: no post-install manifest recorded for this tree, so "
-            "it cannot be proven unmodified — left in place; remove it by "
-            "hand, or re-run install.sh to record one"
-        )
-    return "ok"
-
-
-def execute_directory_phase(
-    ctx: Context,
-    baseline: uninstall_state.Baseline,
-    report: dict[str, uninstall_state.Classification],
-    ledger: uninstall_state.UninstallLedger,
-) -> None:
-    """Execute every owned ``directory:`` action, deepest-path-first.
-
-    Deepest-first so a parent directory is only empty-checked after its own
-    contents have already been processed this same run.
-    """
-    done = ledger.completed_keys()
-    wholesale_dirs = _wholesale_removal_directories(ctx)
-    manifest_dirs = _tree_manifest_directories(ctx)
-    owned_dirs = [
-        key
-        for key, c in report.items()
-        if c.bucket == uninstall_state.BUCKET_OWNED
-        and uninstall_state.key_type(key) == "directory"
-        and c.action == uninstall_state.ACTION_REMOVE
-        and key not in done
-    ]
-
-    def _depth(key: str) -> int:
-        return len(Path(key.partition(":")[2]).parts)
-
-    for key in sorted(owned_dirs, key=_depth, reverse=True):
-        path = Path(key.partition(":")[2])
-        if path in manifest_dirs:
-            outcome = _remove_tree_manifest_directory(baseline, path)
-        else:
-            outcome = _execute_remove_directory(path, wholesale=path in wholesale_dirs)
-        ledger.record(key, uninstall_state.ACTION_REMOVE, outcome)
-
-
-def execute_runtime_phase(
-    ctx: Context,
-    report: dict[str, uninstall_state.Classification],
-    ledger: uninstall_state.UninstallLedger,
-) -> None:
-    """Remove the NVM root wholesale, if owned and not already done."""
-    key = uninstall_state.runtime_key(ctx.home / ".nvm")
-    if key in ledger.completed_keys():
-        return
-    c = report.get(key)
-    if (
-        c is None
-        or c.bucket != uninstall_state.BUCKET_OWNED
-        or c.action != uninstall_state.ACTION_REMOVE
-    ):
-        return
-    outcome = _execute_remove_directory(ctx.home / ".nvm", wholesale=True)
-    ledger.record(key, uninstall_state.ACTION_REMOVE, outcome)
-
-
-_REMOVAL_COMMANDS: dict[str, Callable[[str], list[str]]] = {
-    "apt": uninstall_state.apt_remove_command,
-    "dnf": uninstall_state.dnf_remove_command,
-    "npm": uninstall_state.npm_uninstall_command,
-    "uv-tool": uninstall_state.uv_tool_uninstall_command,
-}
-_RDEPENDS_COMMANDS: dict[str, Callable[[str], list[str]]] = {
-    "apt": uninstall_state.apt_rdepends_command,
-    "dnf": uninstall_state.dnf_whatrequires_command,
-}
-_DOWNGRADE_COMMANDS: dict[str, Callable[[str, str], list[str]]] = {
-    "apt": uninstall_state.apt_downgrade_command,
-    "dnf": uninstall_state.dnf_downgrade_command,
-}
-
-
-def live_package_snapshots(
-    baseline: uninstall_state.Baseline,
-) -> dict[str, dict[str, str] | None]:
-    """Fresh probe results for every manager appearing in recorded transactions."""
-    managers = {t.get("manager") for t in baseline.transactions if t.get("manager")}
-    return {str(m): _capture_package_snapshot(str(m)) for m in managers}
-
-
-def _execute_package_removal(manager: str, name: str) -> str:
-    builder = _REMOVAL_COMMANDS.get(manager)
-    if builder is None:
-        return f"unresolved: no removal command for manager {manager!r}"
-    if run_command(builder(name)).ok:
-        return "ok"
-    return f"unresolved: {manager} removal failed for {name}"
-
-
-def _execute_dependency_removal(manager: str, name: str) -> str:
-    """Remove an introduced dependency, gated on an explicitly-empty rdepends probe.
-
-    Never a broad autoremove — only ever this one named package, and only
-    once its own probe proves nothing else installed still depends on it.
-    """
-    probe_builder = _RDEPENDS_COMMANDS.get(manager)
-    if probe_builder is None:
-        return f"unresolved: no reverse-dependency probe for manager {manager!r}"
-    result = run_command(probe_builder(name), capture=True)
-    verdict = uninstall_state.classify_rdepends_result(result.ok, result.stdout)
-    if verdict != "removable":
-        return f"unresolved: reverse-dependency probe {verdict}"
-    return _execute_package_removal(manager, name)
-
-
-def _execute_downgrade(
-    baseline: uninstall_state.Baseline, manager: str, name: str
-) -> str:
-    """Try each downgrade candidate in order (earliest first, per the ladder).
-
-    Returns ``"halt: ..."`` only for the one named exception to this
-    installer's general no-abort convention: a downgrade command that ran
-    and left the package manager's own reported state different from both
-    the pre-attempt and target versions — state left genuinely uncertain
-    mid-operation, per the plan's "changed-state-then-failed" rule.
-    """
-    candidates = uninstall_state.downgrade_candidates(baseline, manager, name)
-    builder = _DOWNGRADE_COMMANDS.get(manager)
-    if not candidates or builder is None:
-        return "unresolved: no recorded downgrade target for this package"
-    pre = _capture_package_snapshot(manager)
-    for version in candidates:
-        if run_command(builder(name, version)).ok:
-            return "ok"
-        post = _capture_package_snapshot(manager)
-        if (
-            pre is not None
-            and post is not None
-            and post.get(name) != pre.get(name)
-            and post.get(name) != version
-        ):
-            return "halt: changed-state-then-failed downgrade"
-        pre = post
-    return "unresolved: downgrade ladder exhausted, no safe version installed"
-
-
-def execute_package_phase(
-    ctx: Context,
-    baseline: uninstall_state.Baseline,
-    ledger: uninstall_state.UninstallLedger,
-) -> bool:
-    """Remove/downgrade owned packages, reverse transactions order.
-
-    Returns False only when a changed-state-then-failed downgrade halted
-    the phase — callers must skip the subsequent runtime/shared-state
-    phase too when this happens, per the plan's explicit exception to the
-    general no-abort/report-skips convention.
-    """
-    done = ledger.completed_keys()
-    pending_managers = {
-        uninstall_state.transaction_from_dict(t).manager
-        for t in baseline.transactions
-        if any(
-            uninstall_state.package_key(t.get("manager", ""), name) not in done
-            for name in (
-                *uninstall_state.transaction_from_dict(t).requested,
-                *uninstall_state.transaction_from_dict(t).introduced(),
-            )
-        )
-    }
-    snapshots = {m: _capture_package_snapshot(m) for m in pending_managers}
-    for c in uninstall_state.classify_package_transactions(baseline, snapshots):
-        if c.key in done or c.bucket != uninstall_state.BUCKET_OWNED:
-            continue
-        if c.action == uninstall_state.ACTION_DOWNGRADE:
-            outcome = _execute_downgrade(baseline, c.manager, c.name)
-            ledger.record(c.key, c.action, outcome)
-            if outcome.startswith("halt:"):
-                return False
-        elif c.reason == "introduced as a dependency by this transaction":
-            ledger.record(
-                c.key, c.action, _execute_dependency_removal(c.manager, c.name)
-            )
-        else:
-            ledger.record(c.key, c.action, _execute_package_removal(c.manager, c.name))
-    return True
-
-
-def execute_uninstall(
-    ctx: Context,
-    baseline: uninstall_state.Baseline,
-    report: dict[str, uninstall_state.Classification],
-) -> uninstall_state.UninstallLedger:
-    """Perform every safe ``owned`` action, retry-safe via the uninstall ledger.
-
-    Order: services stop/disable first, then the global git hooksPath
-    restore, then file/symlink restore-or-remove, then directories
-    deepest-first, then packages in reverse transaction order, then the NVM
-    runtime last. A changed-state-then-failed downgrade halts the package
-    phase and skips the runtime phase too.
-    """
-    ledger = uninstall_state.UninstallLedger(
-        uninstall_state.uninstall_ledger_path(ctx.state_dir)
-    )
-    execute_service_phase(ctx, baseline, ledger)
-    execute_gitconfig_phase(ctx, baseline, ledger)
-    execute_file_symlink_phase(ctx, baseline, report, ledger)
-    execute_directory_phase(ctx, baseline, report, ledger)
-    if execute_package_phase(ctx, baseline, ledger):
-        execute_runtime_phase(ctx, report, ledger)
-    return ledger
-
-
-def _finalize_uninstall_state(ctx: Context) -> None:
-    """After a fully successful uninstall: release the lock and delete state.
-
-    Deletes baseline snapshots, ``baseline.json``, ``history.jsonl``,
-    ``uninstall.jsonl``, the profile marker, and the state directory itself
-    if it's now empty. Only called when zero unresolved/drifted items
-    remain — a partial uninstall retains everything for a retry.
-
-    Also makes a best-effort (non-ledger, never-blocking) sweep of the
-    state directory's own now-possibly-empty ancestors — ``~/.local/state``
-    and ``~/.local`` — since the generic directory phase deliberately never
-    touches them (see ``_is_state_dir_or_its_ancestor``) precisely because
-    their emptiness could only ever be known *after* this cleanup runs.
-    """
-    uninstall_state.release_uninstall_lock(ctx.state_dir)
-    for path in _uninstall_state_paths(ctx.state_dir):
-        path.unlink(missing_ok=True)
-    ctx.manifest.path.unlink(missing_ok=True)
-    ctx.profile_marker.unlink(missing_ok=True)
-    if ctx.state_dir.is_dir() and not any(ctx.state_dir.iterdir()):
-        ctx.state_dir.rmdir()
-
-    ancestor = ctx.state_dir.parent
-    while ancestor != ctx.home and ctx.home in ancestor.parents:
-        try:
-            if not ancestor.is_dir() or any(ancestor.iterdir()):
-                break
-            ancestor.rmdir()
-        except OSError:
-            break
-        ancestor = ancestor.parent
-
-
-def do_uninstall(ctx: Context) -> int:
-    """Preview and execute a pristine-state uninstall.
-
-    Implements the zero-evidence refusal, the four-bucket preflight
-    report, the confirmation/exit-code contract, retryable execution via
-    the uninstall ledger, and advisory-lock acquisition/release from
-    Implementation Sequence steps 3 and 4. The classifier is deliberately
-    conservative (see ``uninstall_state.classify_ownership_key`` and its two named
-    reclassification overrides) — anything it can't classify with
-    confidence lands in ``unresolved`` rather than being guessed at, so
-    this only ever mutates what preflight already reported as ``owned``.
-    Package removal and service/linger handling are not implemented yet
-    (see ``execute_uninstall``'s docstring).
-    """
-    baseline_file = uninstall_state.baseline_path(ctx.state_dir)
-    if not baseline_file.is_file():
-        print(
-            PALETTE.error(
-                f"no baseline at {baseline_file} — nothing to uninstall from"
-            ),
-            file=sys.stderr,
-        )
-        print(
-            PALETTE.error(
-                "for a guaranteed pristine reset, see the WSL unregister/recreate "
-                "instructions in README.md"
-            ),
-            file=sys.stderr,
-        )
-        return 2
-
-    # A real (non-dry-run) run with no --yes and no keyboard to confirm on
-    # is a guaranteed refusal no matter what the preflight report says, so
-    # check for it before printing that report — otherwise the error that
-    # actually matters ends up buried under a 100+ line dump the user can't
-    # act on anyway.
-    if not ctx.opts.dry_run and not ctx.opts.yes and not sys.stdin.isatty():
-        print(
-            PALETTE.error("refusing a non-interactive real run without --yes"),
-            file=sys.stderr,
-        )
-        return 2
-
-    report = build_preflight_report(ctx)
-    if report is None:
-        print(
-            PALETTE.error(
-                f"no baseline at {baseline_file} — nothing to uninstall from"
-            ),
-            file=sys.stderr,
-        )
-        return 2
-    package_report = build_package_preflight(ctx) or []
-    guard_annotations = _vscode_guard_preflight_annotations(ctx, report)
-
-    _print_preflight_report(
-        report,
-        package_report,
-        quiet=ctx.opts.quiet,
-        guard_annotations=guard_annotations,
-    )
-
-    if ctx.opts.dry_run:
-        print(PALETTE.header("Dry run complete — nothing was changed."))
-        return 0
-
-    if not ctx.opts.yes:
-        print()
-        print("Type UNINSTALL to proceed: ", end="", flush=True)
-        if _read_confirmation_token() != "UNINSTALL":
-            print(
-                PALETTE.error("confirmation not received — aborting"), file=sys.stderr
-            )
-            return 2
-
-    acquired, stale = uninstall_state.acquire_uninstall_lock(ctx.state_dir)
-    if not acquired:
-        print(
-            PALETTE.error("another --uninstall is already running on this machine"),
-            file=sys.stderr,
-        )
-        return 2
-    if stale is not None:
-        print(
-            PALETTE.warn(
-                f"reclaimed a stale uninstall lock (was held by pid {stale.pid})"
-            )
-        )
-
-    try:
-        baseline = uninstall_state.load_baseline(ctx.state_dir)
-        if baseline is None:
-            print(
-                PALETTE.error(
-                    f"no baseline at {baseline_file} — nothing to uninstall from"
-                ),
-                file=sys.stderr,
-            )
-            return 2
-
-        ledger = execute_uninstall(ctx, baseline, report)
-        failed = [
-            e
-            for e in ledger.entries()
-            if str(e.get("outcome", "")).startswith(("unresolved", "halt"))
-        ]
-        unresolved_keys = [
-            key
-            for key, c in report.items()
-            if c.bucket
-            in (uninstall_state.BUCKET_UNRESOLVED, uninstall_state.BUCKET_DRIFTED)
-        ] + [
-            c.key
-            for c in package_report
-            if c.bucket
-            in (uninstall_state.BUCKET_UNRESOLVED, uninstall_state.BUCKET_DRIFTED)
-        ]
-
-        if not failed and not unresolved_keys:
-            _finalize_uninstall_state(ctx)
-            print(
-                PALETTE.header("Uninstall complete — no installer footprint remains.")
-            )
-            return 0
-
-        # Preflight explains why something was never *attempted*; these are
-        # the ones that were attempted and did not complete. Their reasons
-        # only ever reached uninstall.jsonl, so a run that deliberately
-        # preserved something — a tree the user added to, a package still
-        # depended on — looked identical to an unexplained failure.
-        if failed:
-            print(PALETTE.warn(f"  attempted but not completed ({len(failed)}):"))
-            for entry in failed:
-                reason = str(entry.get("outcome", "")).partition(": ")[2]
-                print(PALETTE.warn(f"    {entry.get('key', '')} — {reason}"))
-
-        print(
-            PALETTE.warn(
-                f"⚠ uninstall incomplete — {len(failed) + len(unresolved_keys)} "
-                "item(s) remain unresolved (see the preflight report above); "
-                "re-run --uninstall to retry"
-            )
-        )
-        return 1
-    finally:
-        uninstall_state.release_uninstall_lock(ctx.state_dir)
 
 
 # ── links.toml audit ──────────────────────────────────────────────────────────
@@ -4599,10 +2639,10 @@ def _check_applicable_links(
     a defect. That is also what makes the widened-harness default safe — an
     entry for a harness that was never provisioned has no destination to
     report on. Passing ``report_uninstalled`` additionally flags a missing
-    destination whose source exists but that the manifest has never once
-    recorded creating — genuinely never installed, as distinct from a link
-    that was installed and later removed (rollback or manual cleanup), which
-    a manifest record still explains and which stays silent either way.
+    destination whose source exists but that the links record has never
+    recorded — genuinely never installed, as distinct from a link
+    that was installed and later removed by hand, which
+    the record still explains and which stays silent either way.
 
     Returns:
         The findings by bucket, and a count per *other* checkout the live
@@ -4615,11 +2655,7 @@ def _check_applicable_links(
     foreign: dict[Path, int] = {}
     installed_dests: set[Path] = set()
     if report_uninstalled:
-        installed_dests = {
-            Path(str(entry["dest"]))
-            for entry in ctx.manifest.entries()
-            if entry.get("kind") == "symlink-created" and "dest" in entry
-        }
+        installed_dests = {Path(dest) for dest in ctx.links_record.links}
     for src, dest, rel, applicable in links:
         if not applicable:
             continue
@@ -4692,7 +2728,7 @@ def _check_applicable_links(
 def _find_orphaned_links(
     ctx: Context, links: Sequence[tuple[Path, Path, str, bool]]
 ) -> list[Path]:
-    """Return manifest-recorded symlink destinations no current entry produces.
+    """Return recorded symlink destinations no current entry produces.
 
     Compared against *every* triple's destination rather than only the
     applicable ones: a triple that is merely gated off on this machine (a
@@ -4702,32 +2738,27 @@ def _find_orphaned_links(
     cross-platform machine, or on a run scoped to a different harness.
 
     A destination whose *live* target no longer matches what this repo's
-    manifest recorded creating is not orphaned — it's claimed. Some other
+    record says this installer created is not orphaned — it's claimed. Some other
     tool (most commonly another repo's own installer, sharing this same
     destination) has already repointed it, and unlinking it here would
     delete that tool's live symlink, not ours. 2026-09-07: dotfiles'
     orphan-cleanup deleted three ~/.claude/scripts/*.py symlinks
     agent-toolkit's installer had just created moments earlier in the same
-    install-with-agent-toolkit.sh run, because this check didn't exist —
-    _rollback_symlink already guards the equivalent case before removing
-    anything; this mirrors that same guard here.
+    install-with-agent-toolkit.sh run, because this check didn't exist.
     """
     known = {dest for _src, dest, _rel, _applicable in links}
     known.update(ctx.home / ".local" / "bin" / name for name in INSTALLER_MANAGED_SHIMS)
     orphans: list[Path] = []
     seen: set[Path] = set()
-    for entry in ctx.manifest.entries():
-        if entry.get("kind") != "symlink-created":
-            continue
-        dest = Path(str(entry.get("dest", "")))
+    for dest_text, recorded_src in ctx.links_record.links.items():
+        dest = Path(dest_text)
         if dest in known or dest in seen:
             continue
         seen.add(dest)
-        # A dest that no longer exists needs no report: a past --rollback,
-        # or the user, already cleaned it up.
+        # A dest that no longer exists needs no report: it was already
+        # cleaned up.
         if not _is_symlink(dest) and not _path_exists(dest):
             continue
-        recorded_src = str(entry.get("src", ""))
         if _is_symlink(dest) and recorded_src and os.readlink(dest) != recorded_src:
             continue
         orphans.append(dest)
@@ -4739,7 +2770,7 @@ def _check_orphaned_links(
     links: Sequence[tuple[Path, Path, str, bool]],
     findings: dict[str, list[str]],
 ) -> None:
-    """Add manifest-recorded symlinks that links.toml no longer produces."""
+    """Add recorded symlinks that links.toml no longer produces."""
     for dest in _find_orphaned_links(ctx, links):
         if _is_symlink(dest):
             detail = f"still symlinked → {_link_target(dest)}"
@@ -4749,29 +2780,6 @@ def _check_orphaned_links(
             f"{ctx.display(dest)} — recorded by a past install run, but no "
             f"links.toml entry produces it anymore; {detail}"
         )
-
-
-def _live_backup_paths(ctx: Context) -> set[Path]:
-    """Return manifest-recorded backups that are still live ``--rollback`` payload.
-
-    Liveness means "the destination is still present at all", not "it
-    resolves": ``shutil.move(backup, dest)`` replaces a dangling symlink just
-    as readily as a healthy one, so a broken link does not make its backup
-    disposable. Reporting one would tell the user to delete the only copy of
-    their pre-dotfiles original, which is the opposite of what the backup is
-    for.
-    """
-    live: set[Path] = set()
-    for entry in ctx.manifest.entries():
-        if entry.get("kind") != "file-backed-up":
-            continue
-        dest = Path(str(entry.get("dest", "")))
-        backup = Path(str(entry.get("backup", "")))
-        if not dest.parts or not backup.parts:
-            continue
-        if _path_exists(backup) and (_path_exists(dest) or _is_symlink(dest)):
-            live.add(backup)
-    return live
 
 
 def _dir_applies(
@@ -4805,10 +2813,10 @@ def _check_unmanaged_files(
 ) -> int:
     """Report foreign entries in directories ``links.toml`` owns exclusively.
 
-    Nothing else catches these. ``--rollback`` only inspects what the history
-    recorded, ``--uninstall`` compares against an install-time baseline, and the
-    repo-to-links.toml parity tests check both directions of the mapping yet
-    cannot see a file that exists only on the installed side.
+    Nothing else catches these: the repo-to-links.toml parity tests check both
+    directions of the mapping yet cannot see a file that exists only on the
+    installed side. A ``<name>.bak`` beside a managed destination is the
+    original the installer moved aside, so it is expected, not foreign.
 
     Args:
         specs: Parsed ``[[link]]`` rows, for :func:`_dir_applies`.
@@ -4820,7 +2828,6 @@ def _check_unmanaged_files(
     Returns:
         How many declared directories were actually audited.
     """
-    live_backups = _live_backup_paths(ctx)
     audited = 0
     for dir_spec in managed_dirs:
         directory = expand_dest(dir_spec.dest, ctx.home)
@@ -4844,7 +2851,12 @@ def _check_unmanaged_files(
             continue
         for name in entries:
             path = directory / name
-            if path in managed or path in live_backups:
+            if path in managed:
+                continue
+            if (
+                name.endswith(".bak")
+                and directory / name.removesuffix(".bak") in managed
+            ):
                 continue
             if any(fnmatch.fnmatch(name, pat) for pat in dir_spec.ignore):
                 continue
@@ -4864,7 +2876,7 @@ def _check_unmanaged_files(
 def _cleanup_orphaned_links(
     ctx: Context, links: Sequence[tuple[Path, Path, str, bool]]
 ) -> None:
-    """Remove every orphaned symlink this run finds, plus its manifest entry.
+    """Remove every orphaned symlink this run finds, and forget it in the record.
 
     Runs on every plain install, not just ``--check-links``. Scoped
     strictly to the ORPHANED bucket — a broken-source, wrong-target, or
@@ -4899,25 +2911,14 @@ def _cleanup_orphaned_links(
         with contextlib.suppress(OSError):
             dest.parent.rmdir()
 
-    if removed:
-        try:
-            ctx.manifest.remove_symlink_entries(set(removed))
-        except OSError:
-            ctx.reporter.skip(
-                "orphan cleanup manifest update",
-                "could not rewrite the history file — the symlinks were "
-                "still removed, but a future --rollback may reference them",
-            )
+    ctx.links_record.forget(set(removed))
 
 
 def do_check_links(ctx: Context) -> int:
     """Audit the live symlinks against ``links.toml`` and report, changing nothing.
 
-    Fills the gap between the two existing consistency checks: ``--rollback``
-    only inspects what the history recorded and only asks whether the target
-    string still matches, while ``--uninstall`` compares against an install-time
-    baseline. Neither notices that a link's repo-side source was deleted or
-    renamed, and a plain re-run does not either — ``symlink`` never checks
+    Notices what a plain re-run does not: a link whose repo-side source was
+    deleted or renamed — ``symlink`` never checks
     ``src.exists()`` before creating the link, and stops visiting a
     destination the moment its links.toml entry goes away.
 
@@ -5026,8 +3027,8 @@ def run_install(ctx: Context, specs: Sequence[LinkSpec]) -> int:
         )
         return 2
 
-    capture_uninstall_baseline(ctx, specs)
-    ctx.manifest.init_run(ctx.opts.profile, quiet=ctx.opts.quiet)
+    if ctx.links_record.error:
+        ctx.reporter.skip("orphan cleanup", ctx.links_record.error)
     if ctx.opts.dry_run:
         _header(
             f"==> DRY RUN — no changes will be made. Profile: {ctx.opts.profile}",
@@ -5051,24 +3052,26 @@ def run_install(ctx: Context, specs: Sequence[LinkSpec]) -> int:
         import_rectangle_prefs(ctx)
         set_caps_lock_to_escape(ctx)
         load_watchcommit_agent(ctx)
-    capture_service_baseline(ctx)
     enable_managed_services(ctx)
-    capture_git_hooks_path_baseline(ctx)
     install_global_git_hooks_path(ctx)
 
     install_vim_plug(ctx)
     bootstrap_neovim(ctx)
     write_profile_marker(ctx)
 
-    if ctx.uninstall_baseline is not None:
-        uninstall_state.save_baseline(ctx.state_dir, ctx.uninstall_baseline)
+    try:
+        ctx.links_record.save()
+    except OSError as exc:
+        ctx.reporter.skip(
+            "links record", f"could not write {ctx.links_record.path}: {exc}"
+        )
 
     print_summary(ctx, vscode_drift)
     return 1 if ctx.reporter.skipped else 0
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """Parse arguments, then roll back, uninstall, audit links, or install.
+    """Parse arguments, then audit links or install.
 
     Returns:
         Process exit status: 0 clean, 1 something was skipped (or, under
@@ -5080,12 +3083,6 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     opts = parse_args(sys.argv[1:] if argv is None else argv)
     ctx = build_context(opts)
-
-    if opts.rollback:
-        return do_rollback(ctx)
-
-    if opts.uninstall:
-        return do_uninstall(ctx)
 
     if opts.check_links:
         try:

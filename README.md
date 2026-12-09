@@ -59,7 +59,7 @@ The symlink table lives in **`links.toml`** at the repo root. Each entry can be 
 
 `--profile` controls machine-level concerns (`personal` by default). `--profile=work` excludes `watchcommit` and rejects `opencode`. See [Work profile](#work-profile) below.
 
-Add `--dry-run` to preview any run (including `--rollback`) without writing or removing anything.
+Add `--dry-run` to preview any run without writing or removing anything.
 
 ## What's included
 
@@ -124,21 +124,11 @@ Use `--adopt --harness=...` to pull drifted copy-once settings back into the rep
 - **opencode is excluded entirely**: `--profile=work --harness=opencode` is rejected at argument parsing.
 - **Profile marker**: Written to `~/.local/state/dotfiles/profile`. Subsequent runs with `--profile=personal` will refuse unless `--force` is provided.
 
-## Failures, skips, and rollback
+## Failures, skips, and undo
 
 The installer never aborts on a recoverable failure. Unmet dependencies or skipped steps are highlighted in yellow in the summary; exit code is 1 if anything was skipped.
 
-File mutations are recorded in `~/.local/state/dotfiles/history.jsonl`. `--rollback` reverses every mutation recorded there:
-
-```sh
-./install.sh --rollback
-```
-
-To perform a complete clean slate undo, removing backups and sweeping Neovim and service states:
-
-```sh
-./install.sh --rollback --wipe
-```
+There is no undo command. The installer never deletes your files: a real file where a link belongs is moved aside to `<name>.bak`, and if that `.bak` already exists the step is skipped rather than overwriting either file. To undo a link, delete it (and restore the `.bak` by hand if there was one). `~/.local/state/dotfiles/links.json` records which links the installer made, so a later run removes a link whose `links.toml` row you deleted.
 
 ## Auditing the symlinks (`--check-links`)
 
@@ -155,18 +145,6 @@ Reported categories:
 - **not-a-symlink**: Real file or directory sits where a symlink belongs.
 - **orphaned**: Live symlink recorded by a previous install that is no longer in `links.toml`. (Normal install runs remove orphans automatically; `--check-links` only reports them).
 - **unmanaged**: Files in directories marked exclusive via `[[managed_dir]]` not produced by any link.
-
-## Uninstall mode (`--uninstall`)
-
-`--uninstall` removes or restores everything installed on Ubuntu/WSL (apt) or Fedora (dnf), leaving no local trace that `install.sh` was run:
-
-```sh
-./install.sh --uninstall              # interactive confirmation
-./install.sh --uninstall --dry-run    # preview only
-./install.sh --uninstall --yes        # non-interactive
-```
-
-Operates strictly from a baseline snapshot captured at install time (`~/.local/state/dotfiles/baseline.json`). See [Nuclear reset (WSL)](#nuclear-reset-wsl) if full image re-creation is required.
 
 ## Nuclear reset (WSL)
 

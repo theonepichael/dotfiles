@@ -3,6 +3,28 @@
 This repo's internal tooling changes are logged here. Breaking changes to
 harness CLIs, flags, or behavior get an entry going forward.
 
+## 2026-12-09
+
+### Removed
+
+- **The installer's undo machinery.** `--rollback`, `--wipe`, `--uninstall`
+  and `--yes` are gone (each now exits 2 as an unknown argument), along with
+  `uninstall_state.py`, the append-only `history.jsonl` log and the uninstall
+  baseline. The installer keeps its never-delete rule: a real file where a link
+  belongs moves to `<name>.bak`, and if that `.bak` already exists the step is
+  skipped instead of overwriting either file (`--reseed` follows the same
+  rule). `~/.local/state/dotfiles/links.json` replaces the history for one job
+  only, orphan cleanup: it records which links this installer made, so a run
+  removes a link whose `links.toml` row was deleted. An unreadable record is
+  reported and removes nothing. After pulling, delete the old state by hand:
+  `history.jsonl`, `baseline.json`, `baseline-snapshot-*.blob` and
+  `last-run.tsv` under `~/.local/state/dotfiles/`.
+- **`dev_status_sync.py`** (cross-machine backlog sync, unused since
+  2026-09-24) and its `~/.claude/scripts/` link.
+- **Copies of agent-toolkit tooling:** `claude/scripts/gen_interfaces.py`,
+  `INTERFACES.md`, `contract_fingerprints.json` and
+  `settings_seed_drift_check.py`.
+
 ## 2026-11-17
 
 ### Changed
