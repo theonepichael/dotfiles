@@ -8,7 +8,7 @@ Following the separation of the cross-harness agent toolkit into `agent-toolkit`
 
 - **Shared agent toolkit (`agent-toolkit`)**: The upstream repository at `~/Workspace/agent-toolkit` (or your clone location) owns shared multi-harness agent tooling: slash commands, skills, hooks, MCP server configurations, and cross-harness parity for Claude Code, GitHub Copilot, opencode, Google Antigravity, Pi, and Codex CLI. Refer to `agent-toolkit/README.md` for shared agent tooling documentation.
 - **Personal dotfiles (`dotfiles`)**: This repository owns your personal operating system configuration plus your **personal agent overlay**:
-  - `claude/personal-overlay.md`: Personal workflow rules (backlog management via `dev_status.py`, worktree-first policy, proactive capture, verification standards).
+  - `claude/personal-overlay.md`: Personal workflow rules (backlog management via `work_tracker.py`, worktree-first policy, proactive capture, verification standards).
   - `claude/global-instructions.md`: Composed dynamically by combining upstream core instructions with `personal-overlay.md` via `gen_core_instructions.py`.
   - Personal daemon: `watchcommit` (automatic commit and push).
 

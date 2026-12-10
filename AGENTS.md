@@ -10,7 +10,7 @@ stay dotfiles-owned by design, not as unmigrated leftovers from the
 agent-toolkit split — see agent-toolkit's `MIGRATION.md` ("What done looks
 like") for why the personal-policy overlay composition lives here while
 everything else (scripts, skills, commands) resolves to agent-toolkit.
-General workflow conventions (backlog via `dev_status.py`, git
+General workflow conventions (backlog via `work_tracker.py`, git
 worktree-first policy, verification standards, etc.) are already loaded from
 there — this file doesn't repeat them, only points at what's specific to
 this repo.

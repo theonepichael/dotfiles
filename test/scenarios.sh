@@ -260,8 +260,8 @@ check "pi ruff-format-on-edit extension NOT wired by dotfiles (agent-toolkit's d
   '[[ ! -e ~/.pi/agent/extensions/ruff-format-on-edit.ts ]]'
 check "pi guard-rails extension NOT wired by dotfiles (agent-toolkit's domain)" bash -c \
   '[[ ! -e ~/.pi/agent/extensions/guard-rails.ts ]]'
-check "pi dev-status-tool extension NOT wired by dotfiles (agent-toolkit's domain)" bash -c \
-  '[[ ! -e ~/.pi/agent/extensions/dev-status-tool.ts ]]'
+check "pi work-tracker-tool extension NOT wired by dotfiles (agent-toolkit's domain)" bash -c \
+  '[[ ! -e ~/.pi/agent/extensions/work-tracker-tool.ts ]]'
 reset_home
 
 echo ""

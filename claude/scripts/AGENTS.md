@@ -8,8 +8,9 @@ own local dependency (`dotfiles_cli_common.py`) — kept here because
 `install.py` imports it from its own repo checkout, never via the live
 `~/.claude/scripts/` symlink (see `install.py`'s own `sys.path.insert`
 comment). The harness-runtime scripts every harness
-actually calls through `~/.claude/scripts/` (`dev_status.py`, `grill.py`,
-`second_opinion.py`, and the rest) live in agent-toolkit now. Only what is
+actually calls through `~/.agent-toolkit/scripts/` (`work_tracker.py`,
+`grill.py`, `adversarial_review.py`, and the rest) live in agent-toolkit
+now. Only what is
 easy to get wrong here; general conventions are in the repo root's
 `AGENTS.md` and `STYLE.md`.
 
