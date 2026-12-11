@@ -12,21 +12,25 @@ Gmail/Calendar/Drive MCP servers are deliberately not configured under
 Copilot CLI on this machine, per the `--work` profile's
 no-personal-data-on-work-hardware rule — intentional, not a gap.
 
-### Backlog: this machine's repo-prefix table
+### Backlog: slug prefixes (naming habit only)
 
-| prefix | repo | safe for a worker |
-|---|---|---|
-| `iron-lb-` | iron-logbook | yes |
-| `ajhp-` | ai-job-hunter-pro | yes |
-| `atk-` | agent-toolkit | yes |
-| `meta-` | dotfiles — the harness itself | **never** |
-| `work-` | day-job work | separate policy |
+Slugs here start with a prefix naming the repo the work targets:
 
-`meta-` is the established name dotfiles goes by rather than a literal
-directory name. `meta-` also covers any item touching two repos at once —
-not made safe by any single prefix, so it stays under `meta-`. A `meta-`
-item edits the harness a worker is itself running, which is why it never
-goes to a worker — hand those to a normal session.
+| prefix | repo |
+|---|---|
+| `iron-lb-` | iron-logbook |
+| `ajhp-` | ai-job-hunter-pro |
+| `atk-` | agent-toolkit |
+| `mvc2-` | mvc2-cloud |
+| `meta-` | dotfiles, and any item touching two repos at once |
+| `work-` | day-job work |
+
+The prefix decides nothing. Whether a worker may take an item comes from its
+`related_files` (agent-toolkit's `docs/backlog-items.md`): dotfiles is listed
+in `worker_unsafe_repos` in `~/.agent-toolkit/data/backlog/config.json`, and
+items touching two repos are refused automatically. An item that must not go
+to a worker for any other reason (a manual rollout on another machine, say)
+needs `no_worker: true` with a reason; its prefix will not stop a worker.
 
 `work-` is also what `/standup`'s `work_backlog_prefixes` config filters
 on; keep the two in sync if that prefix ever changes.
