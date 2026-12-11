@@ -4,7 +4,7 @@ House style (short, prescriptive)
 
 Scope & philosophy
 - Uniformity is paramount. Keep interfaces small, explicit, and testable.
-- No runtime third-party dependencies in harness code. The claude/scripts tools and their colocated tests must stay runnable with the system Python and the standard library alone.
+- No runtime third-party dependencies in harness code. The scripts/ Python tools and their colocated tests must stay runnable with the system Python and the standard library alone.
 - Development tooling is a separate concern: test/ and CI use uv with pinned pytest and ruff. Keep those dependencies out of anything that runs at harness runtime.
 
 Python
@@ -33,13 +33,13 @@ Config & secrets
 
 Logging & output
 - Scripts should write normal results to stdout and diagnostics to stderr.
-- Provide --quiet / --verbose toggles via `cli_common.add_verbosity_args` (claude/scripts/dotfiles_cli_common.py, imported as `cli_common`), which also supplies the `qprint` / `vprint` output helpers; gate non-essential stdout with `qprint(..., quiet=quiet)` and diagnostics with `vprint(..., verbose=verbose)`.
+- Provide --quiet / --verbose toggles via `cli_common.add_verbosity_args` (scripts/dotfiles_cli_common.py, imported as `cli_common`), which also supplies the `qprint` / `vprint` output helpers; gate non-essential stdout with `qprint(..., quiet=quiet)` and diagnostics with `vprint(..., verbose=verbose)`.
 - Keep prompts and secrets out of logs by default.
 
 Tests & CI
 - Two intentional test tiers; keep new tests in whichever tier matches the code under test.
 - test/ — pytest suites covering the top-level tooling: the installer and uninstall mode, the lint gates, and the cross-harness invariant guards. Run with `uv run pytest test/`.
-- claude/scripts/test_*.py — standard library unittest, colocated with the scripts they cover and deliberately dependency-free so those tools stay runnable without a `uv sync`. Runnable directly as `python3 test_X.py` from claude/scripts/, and also collected by `uv run pytest` from the repo root, since `testpaths` in pyproject.toml is `["test", "claude/scripts"]`.
+- scripts/test_*.py — standard library unittest, colocated with the scripts they cover and deliberately dependency-free so those tools stay runnable without a `uv sync`. Runnable directly as `python3 test_X.py` from scripts/, and also collected by `uv run pytest` from the repo root, since `testpaths` in pyproject.toml is `["test", "scripts"]`.
 - The repo-root conftest.py sandboxes `HOME` and blocks unmarked real subprocess calls and production-path writes, for the whole suite. A test that needs either must opt in with a marker, and the failure when it does not is a RuntimeError that reads like broken code rather than a missing marker — read test/AGENTS.md before writing one. (Marker names live there, not here, so there is only one place to update if they change.)
 - Dev tooling is declared in the `dev` dependency group in pyproject.toml (pytest and ruff, both pinned) and managed with uv; uv.lock is committed and CI installs from it.
 - Tests should not require network or live LLMs. Mock at the subprocess boundary (`_run_command` / `run_backend_command`) rather than invoking real agy/opencode/copilot binaries.
@@ -52,7 +52,7 @@ Formatting & linting
 - ANN (flake8-annotations) enforces the type-hint requirement above on every function, new or existing.
 - Run `uv run ruff format .` and `uv run ruff check --fix .` before committing Python changes. CI fails on either check, and test/test_lint.py fails the suite as well.
 - Ruff excludes test files (`**/test_*.py`, `test/`). They are lint-exempt, but should still follow the same conventions.
-- Shell files are enforced by `test/lint_shell.sh`: it runs `shellcheck --severity=warning` and `shfmt -i 2 -ci -d` over an explicit in-scope list (`install.sh`, `scripts/export_for_print.sh`, `scripts/export_for_print_trimmed.sh`, `test/run.sh`, `test/scenarios.sh`). CI runs this via `.github/workflows/shell-lint.yml`; run the script locally before committing shell changes. The list is not every shell file in the repo — `scripts/wc-guard` and `githooks/pre-commit` are shell and are not covered.
+- Shell files are enforced by `test/lint_shell.sh`: it runs `shellcheck --severity=warning` and `shfmt -i 2 -ci -d` over an explicit in-scope list (`install.sh`, `scripts/export_for_print.sh`, `scripts/export_for_print_trimmed.sh`, `githooks/pre-commit`, `test/run.sh`, `test/scenarios.sh`). CI runs this via `.github/workflows/shell-lint.yml`; run the script locally before committing shell changes. The list is not every shell file in the repo — `scripts/wc-guard` is shell and is not covered.
 - .github/workflows/python-quality-autofix.yml runs on a weekly schedule and on manual dispatch: it applies safe Ruff fixes, re-verifies the tree, and opens a pull request with the result.
 
 Files & docs

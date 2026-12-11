@@ -4,60 +4,31 @@ Personal cross-platform system configuration for macOS and Linux/WSL. Manages sh
 
 ## Shared coding-agent toolkit vs. personal dotfiles
 
-Following the separation of the cross-harness agent toolkit into `agent-toolkit`:
-
-- **Shared agent toolkit (`agent-toolkit`)**: The upstream repository at `~/Workspace/agent-toolkit` (or your clone location) owns shared multi-harness agent tooling: slash commands, skills, hooks, MCP server configurations, and cross-harness parity for Claude Code, GitHub Copilot, opencode, Google Antigravity, Pi, and Codex CLI. Refer to `agent-toolkit/README.md` for shared agent tooling documentation.
-- **Personal dotfiles (`dotfiles`)**: This repository owns your personal operating system configuration plus your **personal agent overlay**:
-  - `claude/personal-overlay.md`: Personal workflow rules (backlog management via `work_tracker.py`, worktree-first policy, proactive capture, verification standards).
-  - `claude/global-instructions.md`: Composed dynamically by combining upstream core instructions with `personal-overlay.md` via `gen_core_instructions.py`.
+- **Shared agent toolkit (`agent-toolkit`)**: The repository at `~/Workspace/agent-toolkit` (or your clone location) provisions every coding-agent harness: global instructions, slash commands, skills, hooks, settings seeds, output styles and MCP configurations for Claude Code, GitHub Copilot, opencode, Google Antigravity, Pi, and Codex CLI. It also owns the global git hooks path and its no-commit-on-main hook. See `agent-toolkit/README.md`.
+- **Personal dotfiles (`dotfiles`)**: This repository owns your personal operating system configuration, plus one agent file:
+  - `agent/personal-instructions.md`: Personal workflow rules, linked to `~/.agent-toolkit/personal-instructions.md`. agent-toolkit's installer composes it after its core instructions into every harness's global instructions file. It is never linked under `--profile=work`.
   - Personal daemon: `watchcommit` (automatic commit and push).
 
-Claude Code and opencode config (`~/.claude/settings.json`, `~/.config/opencode/opencode.jsonc`) are seeded exclusively by `agent-toolkit`'s installer — this repo does not own or seed either.
+dotfiles links no file agent-toolkit manages (its one link under a harness directory, `~/.claude/scripts/watchcommit_activity.py`, is a watchcommit helper agent-toolkit leaves alone), so the two installers never touch the same file. On a new machine, run dotfiles' installer first, then agent-toolkit's (which takes `--harness`; see its README): agent-toolkit composes the overlay only if the link already exists. After that, either order works. For a zip-only work machine, see [`docs/work-machine-cutover.md`](docs/work-machine-cutover.md). An edit to `agent/personal-instructions.md` (or to agent-toolkit's core) reaches the harnesses at agent-toolkit's next install; its session-start link check says when the composed copy is out of date.
 
 ---
 
-## Dual-repo machines: installation ordering
-
-> **IMPORTANT: Installation on dual-repo machines**
->
-> `agent-toolkit`'s installer symlinks bare upstream core instructions (`CORE_INSTRUCTIONS.md`) to `~/.claude/CLAUDE.md` and equivalent harness paths. If `agent-toolkit/install.py` runs *after* this repo's `install.sh`, it will overwrite and silently detach your personal overlay.
->
-> On any machine that has both repositories checked out, **always install via the wrapper script**:
->
-> ```sh
-> ./scripts/install-with-agent-toolkit.sh --harness=all
-> ```
->
-> The wrapper guarantees the correct installation order: it runs `agent-toolkit`'s installer first, then immediately runs `dotfiles`' installer second to reassert the composed personal overlay.
->
-> After that, edits to `agent-toolkit`'s `claude/CORE_INSTRUCTIONS.md` reach every harness on their own: once committed there, watchcommit recomposes `claude/global-instructions.md` within a couple of polls (via `scripts/watchcommit-pre-tick`) and commits it. A machine whose `agent-toolkit` checkout is behind never rolls the shared file back.
-
-**Work machine, no git checkout?** The wrapper above assumes dotfiles should keep winning those five destinations — correct for a personal machine, wrong for work hardware, which shouldn't carry the personal overlay at all. If dotfiles there is a downloaded ZIP rather than a git checkout, see [`docs/work-machine-cutover.md`](docs/work-machine-cutover.md) for the inverse procedure.
-
----
-
-## Quick start (standalone)
-
-For single-repo setups or personal machines without a separate `agent-toolkit` checkout:
+## Quick start
 
 ```sh
 git clone <repo-url> ~/dotfiles
 cd ~/dotfiles
 chmod +x install.sh
-./install.sh --harness=claude                        # personal machine, Claude Code overlay
-./install.sh --profile=work --harness=copilot         # work machine, Copilot overlay
-./install.sh --harness=claude,opencode                # multiple harnesses
-./install.sh --harness=all                            # every harness (work: all but opencode)
-./install.sh --dry-run --harness=claude               # preview only, nothing written
+./install.sh                     # personal machine
+./install.sh --profile=work      # work machine
+./install.sh --dry-run           # preview only, nothing written
 ```
 
-`./install.sh` is a ~20-line POSIX bootstrap: it finds Python 3.12+ on PATH (preferring `python3.14`, then `python3`) and hands off to **`install.py`**, which is the actual installer. You can also run `python3 install.py --harness=...` directly; flags and behavior are identical, except that `./install.sh` prefers `python3.14` when present while `python3 install.py` uses whatever `python3` resolves to. Python 3.14 is the default runtime; 3.12 stays a supported, CI-tested floor until the work machine's Python is confirmed.
+`./install.sh` is a ~20-line POSIX bootstrap: it finds Python 3.12+ on PATH (preferring `python3.14`, then `python3`) and hands off to **`install.py`**, which is the actual installer. You can also run `python3 install.py` directly; flags and behavior are identical, except that `./install.sh` prefers `python3.14` when present while `python3 install.py` uses whatever `python3` resolves to. Python 3.14 is the default runtime; 3.12 stays a supported, CI-tested floor until the work machine's Python is confirmed.
 
-The symlink table lives in **`links.toml`** at the repo root. Each entry can be gated on `harness`, `platform`, `wsl`, and `profile_exclude`. Copy-once seed files (Pi's `settings.json` and WSL VS Code settings) are handled directly by `install.py`. Claude Code and opencode config are seeded by `agent-toolkit`'s installer instead — see [Dual-repo machines](#dual-repo-machines-installation-ordering).
+The symlink table lives in **`links.toml`** at the repo root. Each entry can be gated on `platform`, `wsl`, and `profile_exclude`. Copy-once seed files (WSL VS Code settings) are handled directly by `install.py`.
 
-`--harness` is required on an install run: choose any combination of `claude`, `copilot`, `opencode`, `agy`, `pi`, `codex` (comma-separated), or `all` on its own for every harness (`--profile=work` leaves out `opencode`). In `dotfiles`, this controls which harness personal overlays and Pi/VS Code settings seeds are wired up.
-
-`--profile` controls machine-level concerns (`personal` by default). `--profile=work` excludes `watchcommit` and rejects `opencode`. See [Work profile](#work-profile) below.
+`--profile` controls machine-level concerns (`personal` by default). `--profile=work` excludes `watchcommit` and the personal instructions overlay. See [Work profile](#work-profile) below.
 
 Add `--dry-run` to preview any run without writing or removing anything.
 
@@ -77,8 +48,7 @@ Add `--dry-run` to preview any run without writing or removing anything.
 | `karabiner/karabiner.json` | `~/.config/karabiner/karabiner.json` | macOS keyboard modifications |
 | `vscode/settings.json` | VS Code user settings | Per-OS path (macOS, Linux, WSL) |
 | `vscode/keybindings.json` | VS Code keybindings | Per-OS path (macOS, Linux, WSL) |
-| `claude/global-instructions.md` | `~/.claude/CLAUDE.md`, `~/.copilot/copilot-instructions.md`, `~/.gemini/GEMINI.md`, `~/.pi/agent/AGENTS.md`, `~/.codex/AGENTS.md` | Composed personal instructions overlay. Codex caps the combined instruction chain at `project_doc_max_bytes` (32 KiB default) and this composed file is already ~31 KB of it, leaving very little headroom for a repo's own `AGENTS.md` chain — raise `project_doc_max_bytes` in `~/.codex/config.toml` if a heavy-`AGENTS.md` repo truncates. |
-| `claude/output-styles/PlainEngineer.md` | `~/.claude/output-styles/PlainEngineer.md` | Custom Claude Code output style |
+| `agent/personal-instructions.md` | `~/.agent-toolkit/personal-instructions.md` | Personal agent instructions overlay, composed in by agent-toolkit (`--profile=personal`) |
 | `scripts/watchcommit.py` | `~/.local/bin/watchcommit` | Background auto-commit daemon (`--profile=personal`) |
 | `scripts/wc-guard` | `~/.local/bin/wc-guard` | Watchcommit pause/resume wrapper |
 | `systemd/watchcommit.service` | `~/.config/systemd/user/watchcommit.service` | Linux systemd user service |
@@ -86,21 +56,17 @@ Add `--dry-run` to preview any run without writing or removing anything.
 
 ### Copy-once seeds
 
-- `pi/settings.json`: Seeded once to `~/.pi/agent/settings.json`.
 - VS Code `settings.json` and `keybindings.json`: Under WSL, copied to the Windows-side AppData roaming directory via the `code` CLI on PATH.
 
-Claude Code (`~/.claude/settings.json`) and opencode (`~/.config/opencode/opencode.jsonc`) config are seeded by `agent-toolkit`'s installer, not this repo's — see [Dual-repo machines](#dual-repo-machines-installation-ordering).
-
-Use `--adopt --harness=...` to pull drifted copy-once settings back into the repository.
+Use `--adopt` to pull drifted copy-once settings back into the repository.
 
 ## The installer does
 
 ### Both platforms
 1. Installs CLI packages: `tmux`, `zoxide`, `eza`, `bat`, `ripgrep`, `lsd`, `ncdu`, `tldr`, `oh-my-posh`, `neovim`, `fd`, `uv`, `ruff`.
-2. Installs NVM and Node/npm if `claude` or `copilot` is selected in `--harness`.
-3. Symlinks every applicable entry in `links.toml` (existing non-symlinks are backed up to `*.bak`).
-4. Seeds copy-once configuration files (Pi's `settings.json`, WSL VS Code).
-5. Bootstraps Neovim plugins (`lazy.nvim` sync) if `nvim` is >=0.11.
+2. Symlinks every applicable entry in `links.toml` (existing non-symlinks are backed up to `*.bak`).
+3. Seeds copy-once configuration files (WSL VS Code).
+4. Bootstraps Neovim plugins (`lazy.nvim` sync) if `nvim` is >=0.11.
 
 ### macOS only
 - Installs Homebrew (Apple Silicon and Intel).
@@ -121,7 +87,7 @@ Use `--adopt --harness=...` to pull drifted copy-once settings back into the rep
 `--profile=work` controls machine-level concerns:
 
 - **watchcommit is excluded entirely**: No binary, no service. Watchcommit auto-pushes to personal remotes and has no place on work hardware.
-- **opencode is excluded entirely**: `--profile=work --harness=opencode` is rejected at argument parsing.
+- **The personal instructions overlay is excluded**: agent-toolkit then links its bare core instructions, so no personal policy reaches work hardware. A machine switched from the personal profile keeps an existing `~/.agent-toolkit/personal-instructions.md` link: delete it by hand, then re-run agent-toolkit's installer.
 - **Profile marker**: Written to `~/.local/state/dotfiles/profile`. Subsequent runs with `--profile=personal` will refuse unless `--force` is provided.
 
 ## Failures, skips, and undo
@@ -136,7 +102,7 @@ There is no undo command. The installer never deletes your files: a real file wh
 
 ```sh
 ./install.sh --check-links
-./install.sh --check-links --harness=claude
+./install.sh --check-links --profile=work
 ```
 
 Reported categories:
@@ -180,6 +146,6 @@ Background daemon that automatically commits and pushes dotfiles changes within 
 - **intel Mac**: `install.py` and `.zprofile` detect `/usr/local/bin/brew` automatically.
 - **Secrets**: `~/.secrets` is gitignored — created manually per machine for environment tokens.
 - **Testing**:
-  - Fast tests: `uv run pytest test/ claude/scripts/` (includes `conftest.py` sandboxing to prevent real filesystem/subprocess mutations).
+  - Fast tests: `uv run pytest test/ scripts/` (includes `conftest.py` sandboxing to prevent real filesystem/subprocess mutations).
   - Linting: `uv run ruff check .` and `uv run ruff format --check .`.
   - Lifecycle tests: `test/run.sh` drives containerized install scenarios against Ubuntu and Fedora Docker images.

@@ -20,7 +20,7 @@ from unittest.mock import patch
 
 import pytest
 
-sys.path.insert(0, str(Path(__file__).parent.parent.parent / "scripts"))
+sys.path.insert(0, str(Path(__file__).parent))
 import watchcommit  # noqa: E402
 
 pytestmark = pytest.mark.allow_real_subprocess
@@ -588,7 +588,7 @@ class GuardActiveTestCase(unittest.TestCase):
         self.assertTrue(watchcommit.is_paused())
 
     def test_real_wc_guard_subprocess_marks_active(self) -> None:
-        wc_guard = Path(__file__).parent.parent.parent / "scripts" / "wc-guard"
+        wc_guard = Path(__file__).parent / "wc-guard"
         env = {**os.environ, "XDG_STATE_HOME": str(self.xdg_state_home)}
         proc = subprocess.Popen([str(wc_guard), "sleep", "5"], env=env)
         self.addCleanup(lambda: proc.poll() is None and proc.kill())

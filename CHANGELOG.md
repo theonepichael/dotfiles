@@ -3,6 +3,42 @@
 This repo's internal tooling changes are logged here. Breaking changes to
 harness CLIs, flags, or behavior get an entry going forward.
 
+## 2026-12-10
+
+### Removed
+
+- **Harness provisioning.** agent-toolkit's installer now provisions every
+  coding-agent harness, including composing the personal instructions overlay
+  into each global instructions file, so dotfiles links no file agent-toolkit
+  manages. `--harness` is gone (it now exits 2 as an unknown argument; plain
+  `./install.sh` is an install run), as is the `harness` field in
+  `links.toml`. Removed with it: `claude/` (the composed
+  `global-instructions.md`, `gen_core_instructions.py`, and the PlainEngineer
+  output style, which moved to agent-toolkit), `codex/` (Codex's
+  `config.toml` and `rules/default.rules`, which Codex writes itself),
+  `scripts/install-with-agent-toolkit.sh`, `scripts/watchcommit-pre-tick`,
+  and the global git hooks-path step with its `githooks-global/` copy, which
+  agent-toolkit owns. dotfiles' own pre-commit hook now sources
+  agent-toolkit's no-commit-on-main lib and refuses the commit if it is
+  missing.
+
+### Changed
+
+- **The personal overlay** moved from `claude/personal-overlay.md` to
+  `agent/personal-instructions.md`, linked to
+  `~/.agent-toolkit/personal-instructions.md` for agent-toolkit to compose. It
+  is never linked under `--profile=work`.
+- **`claude/scripts/`'s remaining tools** (`dotfiles_cli_common.py`,
+  `watchcommit_activity.py` and their tests) moved to `scripts/`.
+- **Once per machine, before pulling:** turn the Codex links into local
+  files while their targets still exist, so Codex keeps its settings. For
+  each of `~/.codex/config.toml` and `~/.codex/rules/default.rules`:
+  `cp -L F F.local && mv F.local F`. After pulling, run dotfiles'
+  `./install.sh` first (its orphan cleanup removes the harness links it made
+  and forgets, without deleting, the two now-local Codex files), then
+  agent-toolkit's installer, which composes the overlay dotfiles just linked
+  and links the PlainEngineer style.
+
 ## 2026-12-09
 
 ### Removed

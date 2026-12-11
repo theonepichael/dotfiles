@@ -1,23 +1,13 @@
-# Work machine cutover: zip-only, `--profile=work`
+# Work machine setup: zip-only, `--profile=work`
 
-A runbook for provisioning `agent-toolkit` on a machine where dotfiles is
-already installed from a downloaded ZIP — no git checkout, no `git pull`,
-no SSH key or PAT. This is the **inverse** case of README.md's "Dual-repo
-machines: installation ordering" section: that section's wrapper
-(`scripts/install-with-agent-toolkit.sh`) exists so dotfiles' composed
-personal overlay always wins the five shared destinations, which is correct
-for a personal machine. A work machine wants the opposite — agent-toolkit's
-bare content on those five destinations, no personal overlay — so the
-wrapper is *not* what to run here. This file is the alternative procedure
-for that case.
+A runbook for provisioning a work machine where dotfiles and agent-toolkit
+are both installed from downloaded ZIPs: no git checkout, no `git pull`, no
+SSH key or PAT.
 
 ## The situation
 
-Two repos manage global harness config. `agent-toolkit` owns the shared
-skills, scripts, and per-harness plumbing. `dotfiles` owns everything
-genuinely personal — nvim, shell, Alacritty — and, on top of that, still
-composes a personal-policy overlay into five destinations both repos know
-how to write:
+agent-toolkit provisions every coding-agent harness, including each one's
+global instructions file:
 
 | Harness | Destination |
 | --- | --- |
@@ -27,78 +17,61 @@ how to write:
 | Pi | `~/.pi/agent/AGENTS.md` |
 | Codex | `~/.codex/AGENTS.md` |
 
-On a work machine those five should carry agent-toolkit's bare
-`CORE_INSTRUCTIONS.md` — no repo-prefix table, no cross-machine sync, no
-personal-account content on work hardware.
+On a personal machine those carry agent-toolkit's core plus the personal
+overlay that dotfiles links to `~/.agent-toolkit/personal-instructions.md`.
+On a work machine they must carry the bare core: no repo-prefix table, no
+cross-machine sync, no personal-account content on work hardware. dotfiles'
+`--profile=work` never links the overlay, so with no overlay present,
+agent-toolkit links its bare `CORE_INSTRUCTIONS.md`. The two installers
+touch disjoint files, so their order does not matter.
 
 ## Before you start
 
-- **Decide the harness list for this machine.** Any of `claude, copilot,
-  agy, pi, codex`. `opencode` is refused outright under `--profile=work` —
-  don't include it. codex/copilot/agy are best-effort tier: the five base
-  skills work, but `standup`/`to-tickets` genuinely don't exist there yet
-  (not broken, just absent).
+- **Decide the harness list for this machine** (agent-toolkit's
+  `--harness`). Any of `claude, copilot, agy, pi, codex`. `opencode` is
+  refused outright under `--profile=work`.
 - **Check `~/dotfiles` for anything that isn't part of the repo.** A fresh
-  ZIP only adds/overwrites the files it contains — it won't touch anything
+  ZIP only adds or overwrites the files it contains; it won't touch anything
   dropped in there by hand. You're about to replace the directory wholesale
   (see step 1), so pull out anything local-only first.
 - **Confirm browser access to both GitHub repos.** A ZIP download is
-  authenticated by your logged-in browser session, not an SSH key or
-  PAT — this works the same for the private `agent-toolkit` repo as it does
-  for dotfiles; you own it, no collaborator step needed.
+  authenticated by your logged-in browser session, not an SSH key or PAT.
 
 ## The procedure
 
-### 1. Replace `~/dotfiles` wholesale (dotfiles)
+### 1. Replace `~/dotfiles` wholesale
 
-Download the current dotfiles ZIP the way you always do, then remove the
-old directory entirely and extract fresh under the same path. A zip overlay
-wouldn't delete `pi/`, `copilot/`, or `agy/` on its own — those trees were
-dropped from dotfiles upstream (2026-09-04), and a clean re-extract is what
-actually removes them locally too.
+Download the current dotfiles ZIP, remove the old directory entirely, and
+extract fresh under the same path. A ZIP overlay would not delete trees that
+were dropped upstream (`claude/`, `codex/`, `githooks-global/`); a clean
+re-extract does.
 
-### 2. Download & extract agent-toolkit (agent-toolkit)
+### 2. Download and extract agent-toolkit
 
 From `github.com/theonepichael/agent-toolkit` → Code → Download ZIP.
 Extract wherever you'd like it to live, e.g. `~/Workspace/agent-toolkit`.
 
-### 3. Run dotfiles' installer first (dotfiles — first)
-
-This is the one place the order reverses from README.md's dual-repo
-section. Running dotfiles first claims nvim/shell/Alacritty — unconditional,
-no harness or profile scoping touches those entries — and, temporarily, the
-five shared destinations too. That's expected; step 4 overwrites those five
-on purpose.
+### 3. Make sure no overlay file is present
 
 ```sh
-cd ~/dotfiles
-python3 install.py --profile=work --harness=claude,copilot,pi,codex
+ls -l ~/.agent-toolkit/personal-instructions.md   # should not exist
 ```
 
-Swap in your actual harness list. `watchcommit` is
-excluded automatically under `--profile=work` (`profile_exclude =
-["work"]` in `links.toml`) — nothing to do there.
+If it exists (left by an earlier personal-profile run), delete it. Its
+presence is what makes agent-toolkit compose the personal overlay.
 
-### 4. Run agent-toolkit's installer second, with the override (agent-toolkit — second)
-
-`agent-toolkit/install.py` detects `~/dotfiles` and silently skips the five
-shared destinations unless told otherwise — that guard exists to stop a
-direct run from accidentally dropping a *personal* machine's overlay. Here
-you want the opposite outcome on purpose, so pass the override its own skip
-message names:
+### 4. Run both installers, with `--profile=work`
 
 ```sh
-cd ~/Workspace/agent-toolkit
-# dotfiles is present, so the override is required to win these 5 paths:
-AGENT_TOOLKIT_INSTALL_WRAPPER=1 python3 install.py --profile=work --harness=claude,copilot,pi,codex
+cd ~/dotfiles && python3 install.py --profile=work
+cd ~/Workspace/agent-toolkit && python3 install.py --profile=work --harness=claude,copilot,pi,codex
 ```
 
-Same harness list as step 3. This run wins the five shared destinations
-back with agent-toolkit's bare content, and claims every harness-specific
-skill/script agent-toolkit manages. It never touches nvim/shell/Alacritty —
-those stay exactly as step 3 left them.
+Swap in your actual harness list. `watchcommit` and the overlay are excluded
+automatically under `--profile=work` (`profile_exclude = ["work"]` in
+dotfiles' `links.toml`).
 
-### 5. Wire the shell integration (shell)
+### 5. Wire the shell integration
 
 Add to `~/.zshrc` (or `~/.bashrc`) if it isn't already there from a
 previous provisioning pass:
@@ -107,46 +80,38 @@ previous provisioning pass:
 [[ -f "$HOME/.agent-tools.zsh" ]] && source "$HOME/.agent-tools.zsh"
 ```
 
-### 6. Audit both link tables (verify — both repos)
+### 6. Audit both link tables
 
 Read-only, mutates nothing:
 
 ```sh
 python3 install.py --check-links --harness=claude,copilot,pi,codex --profile=work   # in agent-toolkit
-python3 install.py --check-links --harness=claude,copilot,pi,codex --profile=work   # in ~/dotfiles
+python3 install.py --check-links --profile=work                                      # in ~/dotfiles
 ```
 
-Both should report every entry present, correct, and backed by a file that
-exists — zero broken-source, wrong-target, or orphaned.
+Both should report zero broken-source, wrong-target, or orphaned entries.
 
-### 7. Spot-check the five destinations (verify — spot check)
-
-The check above proves the manifests agree with the filesystem — it won't
-tell you *which* repo won each destination. Confirm directly:
+### 7. Spot-check the instruction destinations
 
 ```sh
 readlink ~/.claude/CLAUDE.md   # should end in agent-toolkit/claude/CORE_INSTRUCTIONS.md
 readlink ~/.codex/AGENTS.md
 ```
 
-If either still points into `~/dotfiles/claude/global-instructions.md`,
-step 4 didn't run with the override, or ran before step 3 rather than
-after — re-run step 4.
+If either ends in `generated/CORE_INSTRUCTIONS.md`, an overlay file is still
+present: repeat step 3, then re-run agent-toolkit's installer.
 
 ## Worth knowing going in
 
 - Only Claude Code has an actual tightened `settings.work.json` today — the
   other harnesses just get their normal seed under `--profile=work`.
-- `/second-opinion`'s non-Claude model keys come from your own
-  `~/.secrets` (`SECOND_OPINION_*`) — nothing here creates that file. Skip
-  it, or supply work-appropriate keys, before relying on that skill.
+- `/adversarial-review`'s non-Claude model keys come from your own
+  `~/.secrets` (`ADVERSARIAL_REVIEW_*`) — nothing here creates that file.
+  Skip it, or supply work-appropriate keys, before relying on that skill.
 - Neither checkout is a git repo on this machine, so there's no
   `/backlog-item` worktree workflow for contributing fixes back to either
   repo from here — fine if you're only using the tools, not developing
   them, on this machine.
-- This exact shape — dotfiles-then-agent-toolkit, zip-sourced,
-  `--profile=work`, no git — hasn't been run live before. Treat steps 6/7
-  as the real test, not a formality.
 
 ## If something's wrong
 

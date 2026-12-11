@@ -51,15 +51,14 @@ Pre-tick hook (opt-in, per repo): on a tick with nothing local to protect
 the fast-forward pull succeeded, an executable <repo>/scripts/watchcommit-pre-tick
 is run with the repo as cwd, in its own process group, with a
 PRE_TICK_TIMEOUT-second limit (the whole group is killed on timeout). It lets
-a repo regenerate derived files from the freshly pulled state -- dotfiles uses
-it to recompose global-instructions.md from agent-toolkit. Whatever it writes
+a repo regenerate derived files from the freshly pulled state. Whatever it writes
 is committed by the *next* tick through the ordinary change path, with every
 check above still applying; watchcommit itself knows nothing about what the
 hook does. Its output is echoed to stderr, and a failure or timeout is logged
 and never fails or backs off the cycle.
 
 Main-branch interaction: the no-commit-on-main pre-commit hook
-(githooks-global/lib/no-commit-on-main.sh) blocks every human/agent commit
+(agent-toolkit's githooks-global/lib/no-commit-on-main.sh) blocks every human/agent commit
 to main, but watchcommit's design commits straight to main — so the daemon
 sets WATCHCOMMIT_DAEMON=1 in its own process env (see DAEMON_ENV_KEY below)
 and the hook exempts exactly that process tree. When a commit is still
@@ -105,7 +104,7 @@ MSG_GEN_CWD = Path(tempfile.gettempdir())  # invariant: never inside a watched r
 
 # Identity marker watchcommit sets in its own process env (main(), before any
 # git child is spawned) so the no-commit-on-main pre-commit hook
-# (githooks-global/lib/no-commit-on-main.sh) can tell the daemon's sanctioned
+# (agent-toolkit's githooks-global/lib/no-commit-on-main.sh) can tell the daemon's sanctioned
 # loss-protection commits apart from every other direct commit to main, which
 # stays blocked. git passes the env down to the hook. Exact-value match on the
 # hook side — WATCHCOMMIT_DAEMON=0 (or any other value) bypasses nothing.

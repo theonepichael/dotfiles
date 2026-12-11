@@ -24,7 +24,6 @@ import pytest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
-sys.path.insert(0, str(REPO_ROOT / "claude" / "scripts"))
 
 
 import install  # noqa: E402 — must follow sys.path.insert above
@@ -58,7 +57,6 @@ def home(tmp_path):
 def make_ctx(
     home,
     *,
-    harnesses=("claude",),
     profile="personal",
     dry_run=False,
     force=False,
@@ -73,7 +71,6 @@ def make_ctx(
 ):
     """Build a Context pointed at a throwaway home and the real repo."""
     opts = install.Options(
-        harnesses=tuple(harnesses),
         profile=profile,
         dry_run=dry_run,
         force=force,
@@ -116,7 +113,6 @@ def offline_install(monkeypatch):
         "install_mac_packages",
         "install_linux_packages",
         "enable_managed_services",
-        "install_global_git_hooks_path",
         "load_watchcommit_agent",
         "import_rectangle_prefs",
         "set_caps_lock_to_escape",
@@ -145,41 +141,21 @@ def parse_error(argv, capsys):
 @pytest.mark.parametrize(
     ("argv", "expected"),
     [
-        (["--harness="], "empty value"),
-        (["--harness=claude,"], "empty value"),
-        (["--harness=bogus"], "unknown harness: bogus"),
-        ([], "no --harness specified"),
         (["--bogus"], "unknown argument: --bogus"),
         # The pre-harness flags were a hard cutover with no back-compat
         # shims, so they fall through to the generic unknown-argument path.
         (["--work"], "unknown argument: --work"),
         (["--copilot"], "unknown argument: --copilot"),
-        (["--profile=nope", "--harness=claude"], "invalid --profile: nope"),
-        (
-            ["--profile=work", "--harness=opencode"],
-            "--harness=opencode is not allowed with --profile=work",
-        ),
-        (
-            ["--profile=work", "--harness=copilot,opencode"],
-            "--harness=opencode is not allowed with --profile=work",
-        ),
-        (["--adopt", "--reseed", "--harness=claude"], "cannot be used together"),
-        (["--reseed"], "no --harness specified"),
+        # agent-toolkit provisions every harness now; the flag is gone, not
+        # silently ignored.
+        (["--harness=claude"], "unknown argument: --harness=claude"),
+        (["--profile=nope"], "invalid --profile: nope"),
+        (["--adopt", "--reseed"], "cannot be used together"),
         (["--check-links", "--adopt"], "--check-links must be used alone"),
         (
             ["--report-uninstalled"],
             "--report-uninstalled can only be used with --check-links",
         ),
-        (
-            ["--report-uninstalled", "--harness=claude"],
-            "--report-uninstalled can only be used with --check-links",
-        ),
-        (["--harness=all,claude"], "--harness=all cannot be combined"),
-        (["--harness=all", "--harness=claude"], "--harness=all cannot be combined"),
-        # The mix is reported ahead of the unknown name.
-        (["--harness=all,bogus"], "--harness=all cannot be combined"),
-        (["--harness=all,"], "empty value"),
-        (["--harness=ALL"], "unknown harness: ALL"),
     ],
 )
 def test_argument_errors_exit_2(argv, expected, capsys):
@@ -202,69 +178,30 @@ def test_unknown_argument_reported_before_bad_value(capsys):
     assert "invalid --profile" not in err
 
 
-def test_repeated_harness_flags_accumulate():
-    opts = install.parse_args(["--harness=claude", "--harness=copilot"])
-    assert opts.harnesses == ("claude", "copilot")
-
-
-def test_comma_separated_harnesses():
-    opts = install.parse_args(["--harness=claude,opencode,agy"])
-    assert opts.harnesses == ("claude", "opencode", "agy")
-
-
-def test_harness_all_selects_every_harness_in_order(monkeypatch):
-    """No CLI check here: all is every harness even with nothing on PATH."""
-    monkeypatch.setenv("PATH", "")
-    opts = install.parse_args(["--harness=all"])
-    assert opts.harnesses == ("claude", "copilot", "opencode", "agy", "pi", "codex")
-
-
-def test_repeated_harness_all_collapses():
-    opts = install.parse_args(["--harness=all,all", "--harness=all"])
-    assert opts.harnesses == ("claude", "copilot", "opencode", "agy", "pi", "codex")
-
-
-def test_harness_all_under_work_profile_leaves_out_opencode():
-    opts = install.parse_args(["--profile=work", "--harness=all"])
-    assert opts.harnesses == ("claude", "copilot", "agy", "pi", "codex")
-
-
-def test_error_messages_name_all(capsys):
-    _, err = parse_error(["--harness=bogus"], capsys)
-    assert "or all" in err
-    _, err = parse_error([], capsys)
-    assert "or all" in err
-
-
 def test_legacy_depart_flag_is_rejected(capsys):
     code, err = parse_error(["--depart"], capsys)
     assert code == 2
     assert "unknown argument: --depart" in err
 
 
-def test_duplicate_harness_is_collapsed():
-    opts = install.parse_args(["--harness=claude,claude", "--harness=claude"])
-    assert opts.harnesses == ("claude",)
-
-
 def test_defaults():
-    opts = install.parse_args(["--harness=claude"])
+    opts = install.parse_args([])
     assert opts.profile == "personal"
     assert not (opts.force or opts.dry_run or opts.no_nvim_pin)
 
 
 def test_no_nvim_pin_flag_parses():
-    opts = install.parse_args(["--harness=claude", "--no-nvim-pin"])
+    opts = install.parse_args(["--no-nvim-pin"])
     assert opts.no_nvim_pin
 
 
 def test_reseed_flag_parses():
-    opts = install.parse_args(["--harness=claude", "--reseed"])
+    opts = install.parse_args(["--reseed"])
     assert opts.reseed
 
 
 def test_adopt_flag_parses():
-    opts = install.parse_args(["--harness=claude", "--adopt"])
+    opts = install.parse_args(["--adopt"])
     assert opts.adopt
 
 
@@ -278,74 +215,6 @@ def test_links_table_parses_and_sources_exist(links):
         assert spec.dest.startswith("~/")
 
 
-# 2026-09-07 (meta-agent-toolkit-wrapper-enforcement): dotfiles_cli_common.py
-# is install.py's own
-# repo-relative dependencies -- it imports them from its own checkout, never
-# via the live ~/.claude/scripts/ symlink -- but agent-toolkit is their
-# permanent live-symlink owner per managed-dir-resolution, so they
-# intentionally have no links.toml row here anymore. See links.toml's own
-# comment and test_link_ownership_boundary.py, which guards the live-symlink
-# side of this split.
-_REPO_LOCAL_ONLY_SCRIPTS = frozenset(
-    {
-        "dotfiles_cli_common.py",
-    }
-)
-
-
-def test_every_claude_script_has_a_links_entry(links):
-    """Every production (non-test) script in claude/scripts/ must have a
-    links.toml entry, or ~/.claude/scripts/<name> silently never exists at
-    install time -- caught live twice already (test_dev_status.py's
-    pre-existing manual symlink papering over a missing entry, then
-    vitals_promotion.py shipping with no entry at all, found via a live
-    grill-me spot-check). Test files are excluded: they're always run
-    in-repo (``python3 test_X.py`` from claude/scripts/), never invoked via
-    the deployed ~/.claude/scripts/ path by any skill or production script.
-    _REPO_LOCAL_ONLY_SCRIPTS above are also excluded -- see its comment.
-    """
-    linked_srcs = {spec.src for spec in links}
-    scripts = sorted((REPO_ROOT / "claude" / "scripts").glob("*.py"))
-    production_scripts = [
-        p
-        for p in scripts
-        if not p.name.startswith("test_") and p.name not in _REPO_LOCAL_ONLY_SCRIPTS
-    ]
-    missing = [
-        p.name
-        for p in production_scripts
-        if f"claude/scripts/{p.name}" not in linked_srcs
-    ]
-    assert not missing, f"claude/scripts scripts missing a links.toml entry: {missing}"
-
-
-def test_no_test_file_has_a_links_entry(links):
-    """The inverse of the coverage rule above: three test files
-    (test_dev_status.py, test_dev_status_sync.py, test_vitals_promotion.py)
-    had accumulated links.toml entries with no functional reason -- nothing
-    in the repo ever invokes a test via the deployed ~/.claude/scripts/
-    path, only via ``python3 test_X.py`` inside the checkout. Removed as
-    unnecessary state; this guards against the pattern creeping back."""
-    linked_test_files = [
-        spec.src
-        for spec in links
-        if spec.src.startswith("claude/scripts/test_") and spec.src.endswith(".py")
-    ]
-    assert not linked_test_files, (
-        f"unnecessary test-file links.toml entries: {linked_test_files}"
-    )
-
-
-def test_claude_script_links_use_correct_dest(links):
-    """A typo'd dest is as broken as a missing entry -- the src still
-    exists so test_links_table_parses_and_sources_exist won't catch it, but
-    ~/.claude/scripts/<name> never gets the right symlink."""
-    for spec in links:
-        if spec.src.startswith("claude/scripts/") and spec.src.endswith(".py"):
-            name = Path(spec.src).name
-            assert spec.dest == f"~/.claude/scripts/{name}", spec.src
-
-
 def test_links_reject_unknown_key(tmp_path):
     bad = tmp_path / "links.toml"
     bad.write_text('[[link]]\nsrc = "a"\ndest = "~/a"\nharnes = "claude"\n')
@@ -353,21 +222,48 @@ def test_links_reject_unknown_key(tmp_path):
         install.load_links(bad)
 
 
-def test_links_reject_unknown_harness(tmp_path):
+def test_links_reject_the_retired_harness_field(tmp_path):
+    """``harness`` was a gating field while dotfiles provisioned harnesses.
+
+    It is an unknown key now, so a row copied from an old links.toml fails
+    loudly instead of linking unconditionally.
+    """
     bad = tmp_path / "links.toml"
-    bad.write_text('[[link]]\nsrc = "a"\ndest = "~/a"\nharness = "nope"\n')
-    with pytest.raises(ValueError, match="unknown harness"):
+    bad.write_text('[[link]]\nsrc = "a"\ndest = "~/a"\nharness = "claude"\n')
+    with pytest.raises(ValueError, match="unknown key"):
         install.load_links(bad)
 
 
-def test_harness_gate(home, links):
-    claude_only = make_ctx(home, harnesses=("claude",))
-    dests = {s.dest for s in links if install.link_applies(s, claude_only)}
-    assert "~/.claude/CLAUDE.md" in dests
-    assert "~/.copilot/copilot-instructions.md" not in dests
-    assert "~/.gemini/GEMINI.md" not in dests
-    # Shared scripts stay linked no matter which harness was picked.
-    assert "~/.claude/scripts/gen_core_instructions.py" in dests
+# Agent-harness roots agent-toolkit's installer owns. A dotfiles row at, under,
+# or above one would fight it over the same files on every install.
+HARNESS_ROOTS = (
+    "~/.claude",
+    "~/.copilot",
+    "~/.gemini",
+    "~/.pi",
+    "~/.codex",
+    "~/.config/opencode",
+)
+# watchcommit's session-start helper: dotfiles' own, in a directory
+# agent-toolkit declares with an ignore entry for it.
+DOTFILES_OWNED_HARNESS_DESTS = {"~/.claude/scripts/watchcommit_activity.py"}
+
+
+def _overlaps(dest: str, root: str) -> bool:
+    dest, root = dest.rstrip("/"), root.rstrip("/")
+    return (
+        dest == root or dest.startswith(root + "/") or root.startswith(dest + "/")
+    )
+
+
+def test_no_row_links_into_a_harness_root(links):
+    clashes = [
+        spec.dest
+        for spec in links
+        if spec.dest not in DOTFILES_OWNED_HARNESS_DESTS
+        and any(_overlaps(spec.dest, root) for root in HARNESS_ROOTS)
+    ]
+    assert clashes == []
 
 
 def test_platform_and_profile_gates(home, links):
@@ -375,6 +271,7 @@ def test_platform_and_profile_gates(home, links):
     dests = {s.dest for s in links if install.link_applies(s, linux_personal)}
     assert "~/.config/systemd/user/watchcommit.service" in dests
     assert "~/.claude/scripts/watchcommit_activity.py" in dests
+    assert "~/.agent-toolkit/personal-instructions.md" in dests
     assert "~/.zprofile" not in dests
     assert "~/.config/Code/User/settings.json" in dests
 
@@ -383,6 +280,8 @@ def test_platform_and_profile_gates(home, links):
     assert "~/.local/bin/watchcommit" not in work_dests
     assert "~/.config/systemd/user/watchcommit.service" not in work_dests
     assert "~/.claude/scripts/watchcommit_activity.py" not in work_dests
+    # Work hardware never carries the personal instructions overlay.
+    assert "~/.agent-toolkit/personal-instructions.md" not in work_dests
 
     mac = make_ctx(home, system="Darwin")
     mac_dests = {s.dest for s in links if install.link_applies(s, mac)}
@@ -569,7 +468,7 @@ def test_adopt_copies_live_claude_text_without_history_or_backup(
     seed.chmod(0o640)
     _stub_clean_git(monkeypatch)
 
-    ctx = make_ctx(home, harnesses=("claude",), adopt=True, dotfiles=repo)
+    ctx = make_ctx(home, adopt=True, dotfiles=repo)
     drift = _seed_claude(ctx, seed, dest)
 
     assert drift == ""
@@ -589,7 +488,7 @@ def test_adopt_refuses_current_home_path_in_live_text(
     dest.write_text(f'{{"hook":"{home}/.claude/hooks/check.sh"}}\n')
     _stub_clean_git(monkeypatch)
 
-    ctx = make_ctx(home, harnesses=("claude",), adopt=True, dotfiles=repo)
+    ctx = make_ctx(home, adopt=True, dotfiles=repo)
     drift = _seed_claude(ctx, seed, dest)
 
     assert drift
@@ -608,7 +507,7 @@ def test_adopt_allows_path_with_current_home_as_textual_prefix(
     dest.write_text(f'{{"hook":"{home}-other/check.sh"}}\n')
     _stub_clean_git(monkeypatch)
 
-    ctx = make_ctx(home, harnesses=("claude",), adopt=True, dotfiles=repo)
+    ctx = make_ctx(home, adopt=True, dotfiles=repo)
     drift = _seed_claude(ctx, seed, dest)
 
     assert drift == ""
@@ -624,7 +523,7 @@ def test_adopt_crlf_only_difference_is_a_noop(tmp_path, home, monkeypatch):
     dest.write_bytes(b'{"model":"same"}\r\n')
     _stub_clean_git(monkeypatch)
 
-    ctx = make_ctx(home, harnesses=("claude",), adopt=True, dotfiles=repo)
+    ctx = make_ctx(home, adopt=True, dotfiles=repo)
     drift = _seed_claude(ctx, seed, dest)
 
     assert drift == ""
@@ -662,7 +561,7 @@ def test_adopt_missing_live_file_is_a_silent_noop(tmp_path, home, monkeypatch):
     _stub_clean_git(monkeypatch)
 
     dest = home / ".claude" / "settings.json"
-    ctx = make_ctx(home, harnesses=("claude",), adopt=True, dotfiles=repo)
+    ctx = make_ctx(home, adopt=True, dotfiles=repo)
     assert _seed_claude(ctx, seed, dest) == ""
     assert not dest.exists()
     assert not ctx.reporter.skipped
@@ -678,7 +577,7 @@ def test_adopt_dry_run_does_not_change_seed(tmp_path, home, monkeypatch, capsys)
     dest.write_text('{"model":"live"}\n')
     _stub_clean_git(monkeypatch)
 
-    ctx = make_ctx(home, harnesses=("claude",), adopt=True, dry_run=True, dotfiles=repo)
+    ctx = make_ctx(home, adopt=True, dry_run=True, dotfiles=repo)
     drift = _seed_claude(ctx, seed, dest)
 
     assert drift == ""
@@ -695,7 +594,7 @@ def test_adopt_refuses_dirty_repo_seed(tmp_path, home, monkeypatch, capsys):
     dest.write_text('{"model":"live"}\n')
     _stub_clean_git(monkeypatch, status=" M claude/settings.json\n")
 
-    ctx = make_ctx(home, harnesses=("claude",), adopt=True, dotfiles=repo)
+    ctx = make_ctx(home, adopt=True, dotfiles=repo)
     drift = _seed_claude(ctx, seed, dest)
 
     assert drift == "model"
@@ -716,7 +615,7 @@ def test_adopt_refuses_untracked_repo_seed(tmp_path, home, monkeypatch, capsys):
         return install.CommandResult(False)
 
     monkeypatch.setattr(install, "run_command", _untracked)
-    ctx = make_ctx(home, harnesses=("claude",), adopt=True, dotfiles=repo)
+    ctx = make_ctx(home, adopt=True, dotfiles=repo)
     drift = _seed_claude(ctx, seed, dest)
 
     assert drift == "model"
@@ -738,7 +637,7 @@ def test_adopt_refuses_symlinked_repo_seed_without_replacing_link(
     dest.parent.mkdir(parents=True)
     dest.write_text('{"model":"live"}\n')
 
-    ctx = make_ctx(home, harnesses=("claude",), adopt=True, dotfiles=repo)
+    ctx = make_ctx(home, adopt=True, dotfiles=repo)
     drift = _seed_claude(ctx, seed, dest)
 
     assert drift
@@ -755,7 +654,7 @@ def test_adopt_empty_live_file_is_reported(tmp_path, home, monkeypatch, capsys):
     dest.write_text("")
     _stub_clean_git(monkeypatch)
 
-    ctx = make_ctx(home, harnesses=("claude",), adopt=True, dotfiles=repo)
+    ctx = make_ctx(home, adopt=True, dotfiles=repo)
     drift = _seed_claude(ctx, seed, dest)
 
     assert drift != ""
@@ -773,7 +672,7 @@ def test_adopt_atomic_failure_preserves_seed(tmp_path, home, monkeypatch, capsys
     _stub_clean_git(monkeypatch)
     monkeypatch.setattr(install.os, "replace", _raise_oserror)
 
-    ctx = make_ctx(home, harnesses=("claude",), adopt=True, dotfiles=repo)
+    ctx = make_ctx(home, adopt=True, dotfiles=repo)
     drift = _seed_claude(ctx, seed, dest)
 
     assert drift == "model"
@@ -791,7 +690,7 @@ def test_reseed_backs_up_and_overwrites_drifted_file(home):
     live["model"] = "drifted-value"
     dest.write_text(json.dumps(live))
 
-    ctx = make_ctx(home, harnesses=("claude",), reseed=True)
+    ctx = make_ctx(home, reseed=True)
     drift = _seed_claude(ctx, seed, dest)
 
     backup = home / ".claude" / "settings.json.bak"
@@ -804,7 +703,7 @@ def test_reseed_when_dest_missing_is_a_plain_copy(home):
     """Eval criterion 2: identical to today's behavior, no new code path."""
     seed = _reseed_repo_seed(home)
     dest = home / ".claude" / "settings.json"
-    ctx = make_ctx(home, harnesses=("claude",), reseed=True)
+    ctx = make_ctx(home, reseed=True)
     drift = _seed_claude(ctx, seed, dest)
 
     assert drift == ""
@@ -816,7 +715,7 @@ def test_reseed_noop_when_drift_is_empty(home):
     """Eval criterion 3: real text drift but no *value* drift is still a no-op."""
     seed_path = _reseed_repo_seed(home)
     dest = home / ".claude" / "settings.json"
-    ctx = make_ctx(home, harnesses=("claude",))
+    ctx = make_ctx(home)
     _seed_claude(ctx, seed_path, dest)
 
     values = json.loads(seed_path.read_text())
@@ -825,7 +724,7 @@ def test_reseed_noop_when_drift_is_empty(home):
     assert dest.read_text() != seed_path.read_text()  # real text drift
     assert install.describe_settings_drift(seed_path, dest) == ""  # no value drift
 
-    reseed_ctx = make_ctx(home, harnesses=("claude",), reseed=True)
+    reseed_ctx = make_ctx(home, reseed=True)
     drift = _seed_claude(reseed_ctx, seed_path, dest)
 
     assert drift == ""
@@ -841,7 +740,7 @@ def test_reseed_dry_run_previews_fresh_backup_and_changes_nothing(home, capsys):
     dest.write_text(json.dumps({"model": "drifted-value"}))
     before = dest.read_text()
 
-    ctx = make_ctx(home, harnesses=("claude",), reseed=True, dry_run=True)
+    ctx = make_ctx(home, reseed=True, dry_run=True)
     drift = _seed_claude(ctx, seed, dest)
     out = capsys.readouterr().out
 
@@ -861,7 +760,7 @@ def test_reseed_dry_run_previews_foreign_backup_blocks_it(home, capsys):
     dest.write_text(json.dumps({"model": "drifted-value"}))
     backup.write_text("foreign\n")
 
-    ctx = make_ctx(home, harnesses=("claude",), reseed=True, dry_run=True)
+    ctx = make_ctx(home, reseed=True, dry_run=True)
     drift = _seed_claude(ctx, seed, dest)
     out = capsys.readouterr().out
 
@@ -881,7 +780,7 @@ def test_reseed_foreign_unrecorded_backup_blocks_reseed(home, capsys):
     dest.write_text(json.dumps({"model": "drifted-value"}))
     backup.write_text("foreign\n")
 
-    ctx = make_ctx(home, harnesses=("claude",), reseed=True)
+    ctx = make_ctx(home, reseed=True)
     drift = _seed_claude(ctx, seed, dest)
     out = capsys.readouterr().out
 
@@ -902,7 +801,7 @@ def test_reseed_backup_move_failure_is_skipped_not_raised(home, monkeypatch, cap
     dest.write_text(json.dumps(live))
     monkeypatch.setattr(install.shutil, "move", _raise_oserror)
 
-    ctx = make_ctx(home, harnesses=("claude",), reseed=True)
+    ctx = make_ctx(home, reseed=True)
     drift = _seed_claude(ctx, seed, dest)
     out = capsys.readouterr().out
 
@@ -924,7 +823,7 @@ def test_reseed_copy_failure_restores_dest_from_backup(home, monkeypatch, capsys
     dest.write_text(json.dumps(live))
     monkeypatch.setattr(install.shutil, "copy", _raise_oserror)
 
-    ctx = make_ctx(home, harnesses=("claude",), reseed=True)
+    ctx = make_ctx(home, reseed=True)
     drift = _seed_claude(ctx, seed, dest)
     out = capsys.readouterr().out
 
@@ -1137,7 +1036,7 @@ def test_run_install_never_provisions_node_or_npm_for_harnesses(
     # exact conditions under which the old layer reinstalled over it.
     monkeypatch.setattr(install, "have", lambda name: True)
 
-    ctx = make_ctx(home, harnesses=("claude", "copilot"))
+    ctx = make_ctx(home)
     install.run_install(ctx, links)
 
     for cmd in calls:
@@ -1158,7 +1057,7 @@ def test_guard_is_inert_without_a_marker(home):
 
 
 def test_marker_not_written_on_personal_run(home, links, offline_install):
-    ctx = make_ctx(home, harnesses=("claude",))
+    ctx = make_ctx(home)
     install.run_install(ctx, links)
     assert not ctx.profile_marker.exists()
 
@@ -1166,27 +1065,20 @@ def test_marker_not_written_on_personal_run(home, links, offline_install):
 # ── whole-run behavior ────────────────────────────────────────────────────────
 
 
-def test_full_run_wires_only_the_selected_harness(home, links, offline_install):
-    ctx = make_ctx(home, harnesses=("claude",))
+def test_full_run_links_the_overlay_and_no_harness_files(home, links, offline_install):
+    ctx = make_ctx(home)
     assert install.run_install(ctx, links) == 0
 
-    assert (home / ".claude" / "CLAUDE.md").is_symlink()
-    assert (home / ".claude" / "scripts" / "gen_core_instructions.py").is_symlink()
+    overlay = home / ".agent-toolkit" / "personal-instructions.md"
+    assert overlay.is_symlink()
+    assert overlay.resolve() == REPO_ROOT / "agent" / "personal-instructions.md"
+    assert not (home / ".claude" / "CLAUDE.md").exists()
     assert not (home / ".copilot" / "copilot-instructions.md").exists()
-    assert not (home / ".config" / "opencode" / "opencode.jsonc").exists()
-    assert not (home / ".gemini" / "GEMINI.md").exists()
-
-
-def test_full_run_is_additive_across_narrowing_selections(home, links, offline_install):
-    install.run_install(make_ctx(home, harnesses=("claude", "copilot")), links)
-    install.run_install(make_ctx(home, harnesses=("claude",)), links)
-
-    # Narrowing --harness on a later run never uninstalls what came before.
-    assert (home / ".copilot" / "copilot-instructions.md").is_symlink()
+    assert not (home / ".codex").exists()
 
 
 def test_full_dry_run_touches_nothing(home, links, offline_install):
-    ctx = make_ctx(home, harnesses=("claude", "opencode"), dry_run=True)
+    ctx = make_ctx(home, dry_run=True)
     install.run_install(ctx, links)
 
     assert not (home / ".vimrc").exists()
@@ -1194,7 +1086,7 @@ def test_full_dry_run_touches_nothing(home, links, offline_install):
 
 
 def test_exit_status_is_1_when_a_step_was_skipped(home, links, offline_install):
-    ctx = make_ctx(home, harnesses=("claude",))
+    ctx = make_ctx(home)
     ctx.reporter.skip("something", "because")
     assert install.run_install(ctx, links) == 1
 
@@ -1387,7 +1279,6 @@ def test_install_neovim_fallback_pins_by_default_even_when_system_nvim_good(
     assert shim.is_symlink()
 
 
-
 def test_install_neovim_fallback_noop_when_already_pinned(home, monkeypatch):
     """Idempotent: once ~/.local/bin/nvim already resolves to our own
     correctly-pinned install, re-running does nothing — no network calls,
@@ -1429,7 +1320,6 @@ def test_install_neovim_fallback_no_pin_still_rescues_when_broken(home, monkeypa
     install._install_neovim_fallback(ctx)
 
 
-
 def test_install_neovim_fallback_installs_when_too_old(home, monkeypatch):
     ctx = make_ctx(home)
     _stub_neovim_fallback(
@@ -1442,7 +1332,6 @@ def test_install_neovim_fallback_installs_when_too_old(home, monkeypatch):
     assert (prefix / "bin" / "nvim").read_text() == "fake nvim binary\n"
     assert shim.is_symlink()
     assert shim.resolve() == (prefix / "bin" / "nvim").resolve()
-
 
     assert list(recorded(ctx)) == [str(shim)]
 
@@ -1807,12 +1696,10 @@ dest = "~/.zshrc"
 [[link]]
 src = "claude/CLAUDE.md"
 dest = "~/.claude/CLAUDE.md"
-harness = "claude"
 
 [[link]]
 src = "copilot/instructions.md"
 dest = "~/.copilot/instructions.md"
-harness = "copilot"
 
 [[link]]
 src = "karabiner/karabiner.json"
@@ -1866,7 +1753,6 @@ def snapshot_tree(root):
 
 
 def check_links_ctx(home, fake_repo, **kwargs):
-    kwargs.setdefault("harnesses", ("claude", "copilot"))
     return make_ctx(home, dotfiles=fake_repo, **kwargs)
 
 
@@ -1936,7 +1822,9 @@ def test_check_links_ignores_gated_off_entry_as_orphan(home, fake_repo, capsys):
     karabiner = home / ".config" / "karabiner" / "karabiner.json"
     karabiner.parent.mkdir(parents=True)
     karabiner.symlink_to(fake_repo / "karabiner" / "karabiner.json")
-    ctx.links_record.record_symlink(karabiner, fake_repo / "karabiner" / "karabiner.json")
+    ctx.links_record.record_symlink(
+        karabiner, fake_repo / "karabiner" / "karabiner.json"
+    )
     capsys.readouterr()
 
     assert install.do_check_links(ctx) == 0
@@ -2055,21 +1943,6 @@ def test_check_links_ignores_uninstalled_entries(home, fake_repo, capsys):
     assert install.do_check_links(ctx) == 0
 
 
-def test_check_links_without_harness_widens_to_every_harness(home, fake_repo, capsys):
-    """No --harness audits all harnesses, so a copilot link is still checked."""
-    wiring = check_links_ctx(home, fake_repo)
-    wire_check_links(wiring, ("copilot/instructions.md", "~/.copilot/instructions.md"))
-    (fake_repo / "copilot" / "instructions.md").unlink()
-    capsys.readouterr()
-
-    code = install.do_check_links(check_links_ctx(home, fake_repo, harnesses=()))
-
-    out = capsys.readouterr().out
-    assert code == 1
-    assert "broken-source (1)" in out
-    assert "~/.copilot/instructions.md" in out
-
-
 def test_check_links_reports_several_buckets_at_once(home, fake_repo, capsys):
     ctx = check_links_ctx(home, fake_repo)
     wire_check_links(
@@ -2146,13 +2019,11 @@ def test_main_dispatches_check_links_without_installing(
 def test_check_links_alone_parses():
     opts = install.parse_args(["--check-links"])
     assert opts.check_links is True
-    assert opts.harnesses == ()
 
 
-def test_check_links_accepts_harness_and_profile():
-    opts = install.parse_args(["--check-links", "--harness=claude", "--profile=work"])
+def test_check_links_accepts_profile():
+    opts = install.parse_args(["--check-links", "--profile=work"])
     assert opts.check_links is True
-    assert opts.harnesses == ("claude",)
     assert opts.profile == "work"
 
 
@@ -2174,7 +2045,7 @@ def test_check_links_accepts_report_uninstalled():
 def test_check_links_rejects_mutating_flags(argv, capsys):
     code, err = parse_error(argv, capsys)
     assert code == 2
-    assert "--check-links must be used alone, apart from --harness and --profile" in err
+    assert "--check-links must be used alone, apart from --profile" in err
 
 
 def test_usage_documents_check_links(capsys):
@@ -2250,17 +2121,15 @@ def test_check_links_never_installed_silent_when_manifest_recorded(
 def test_check_links_never_installed_silent_for_gated_off_row(home, fake_repo, capsys):
     """A row never applicable on this machine never counts as never-installed.
 
-    Scoped to just ``claude`` so the ``copilot`` row is not applicable, while
-    the zsh and claude rows are wired so they cannot also fire and mask the
-    assertion.
+    A Linux run, so the mac-only karabiner row is not applicable, while every
+    other row is wired so none can also fire and mask the assertion.
     """
-    ctx = check_links_ctx(
-        home, fake_repo, harnesses=("claude",), report_uninstalled=True
-    )
+    ctx = check_links_ctx(home, fake_repo, report_uninstalled=True)
     wire_check_links(
         ctx,
         ("zsh/.zshrc", "~/.zshrc"),
         ("claude/CLAUDE.md", "~/.claude/CLAUDE.md"),
+        ("copilot/instructions.md", "~/.copilot/instructions.md"),
     )
     capsys.readouterr()
 
@@ -2344,14 +2213,14 @@ def test_check_links_never_installed_ignores_real_file_in_the_way(
 
 # ── --check-links: unmanaged files in declared-exclusive directories ────────
 
-# One declared directory is pi-only (every row inside it carries
-# harness = "pi"), the other carries no harness at all, so the two exercise
+# One declared directory is mac-only (every row inside it carries
+# platform = "mac"), the other carries no gate at all, so the two exercise
 # both sides of the inherited-scoping rule.
 MANAGED_DIR_TOML = """\
 [[link]]
 src = "ext/one.ts"
 dest = "~/.pi/agent/extensions/one.ts"
-harness = "pi"
+platform = "mac"
 
 [[link]]
 src = "scripts/one.py"
@@ -2379,7 +2248,8 @@ def managed_repo(tmp_path):
 
 def test_check_links_declared_dirs_clean_report_nothing(home, managed_repo, capsys):
     """A declared directory holding only what links.toml produces stays quiet."""
-    ctx = check_links_ctx(home, managed_repo, harnesses=("pi", "claude", "copilot"))
+    # macOS, so the mac-only directory is audited too, not just skipped.
+    ctx = check_links_ctx(home, managed_repo, system="Darwin")
     wire_check_links(
         ctx,
         ("ext/one.ts", "~/.pi/agent/extensions/one.ts"),
@@ -2393,7 +2263,7 @@ def test_check_links_declared_dirs_clean_report_nothing(home, managed_repo, caps
 
 
 def test_check_links_reports_foreign_file_in_declared_dir(home, managed_repo, capsys):
-    ctx = check_links_ctx(home, managed_repo, harnesses=("pi",))
+    ctx = check_links_ctx(home, managed_repo, system="Darwin")
     wire_check_links(ctx, ("ext/one.ts", "~/.pi/agent/extensions/one.ts"))
     (home / ".pi/agent/extensions/stray.ts").write_text("not ours\n")
     capsys.readouterr()
@@ -2416,13 +2286,12 @@ def test_check_links_skips_ignored_files_in_declared_dir(home, tmp_path, capsys)
         "[[link]]\n"
         'src = "ext/one.ts"\n'
         'dest = "~/.pi/agent/extensions/one.ts"\n'
-        'harness = "pi"\n'
         "\n"
         "[[managed_dir]]\n"
         'dest = "~/.pi/agent/extensions"\n'
         'ignore = ["herdr-*.ts", "special.json"]\n'
     )
-    ctx = check_links_ctx(home, repo, harnesses=("pi",))
+    ctx = check_links_ctx(home, repo)
     wire_check_links(ctx, ("ext/one.ts", "~/.pi/agent/extensions/one.ts"))
     (home / ".pi/agent/extensions/herdr-agent-state.ts").write_text("external\n")
     (home / ".pi/agent/extensions/special.json").write_text("external\n")
@@ -2448,7 +2317,7 @@ def test_check_links_skips_manifest_recorded_backup(home, managed_repo, capsys):
     Telling the user to delete it would destroy the only copy of their
     pre-dotfiles original, so it must never read as a foreign file.
     """
-    ctx = check_links_ctx(home, managed_repo, harnesses=("claude",))
+    ctx = check_links_ctx(home, managed_repo)
     target = home / ".claude/scripts/one.py"
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text("the user's original\n")
@@ -2466,7 +2335,7 @@ def test_check_links_skips_manifest_recorded_backup(home, managed_repo, capsys):
 
 def test_check_links_accepts_bak_beside_a_managed_link(home, managed_repo, capsys):
     """``<dest>.bak`` is the original the installer moved aside, not a stray."""
-    ctx = check_links_ctx(home, managed_repo, harnesses=("claude",))
+    ctx = check_links_ctx(home, managed_repo)
     wire_check_links(ctx, ("scripts/one.py", "~/.claude/scripts/one.py"))
     (home / ".claude/scripts/one.py.bak").write_text("moved-aside original\n")
     capsys.readouterr()
@@ -2480,7 +2349,7 @@ def test_check_links_reports_bak_with_no_managed_counterpart(
     home, managed_repo, capsys
 ):
     """A ``.bak`` whose name matches no managed destination is still foreign."""
-    ctx = check_links_ctx(home, managed_repo, harnesses=("claude",))
+    ctx = check_links_ctx(home, managed_repo)
     wire_check_links(ctx, ("scripts/one.py", "~/.claude/scripts/one.py"))
     (home / ".claude/scripts/stray.py.bak").write_text("hand-made\n")
     capsys.readouterr()
@@ -2492,7 +2361,7 @@ def test_check_links_reports_bak_with_no_managed_counterpart(
 
 def test_check_links_absent_declared_dir_is_silent(home, managed_repo, capsys):
     """A directory that was never provisioned here has nothing to audit."""
-    ctx = check_links_ctx(home, managed_repo, harnesses=("pi",))
+    ctx = check_links_ctx(home, managed_repo)
     capsys.readouterr()
 
     assert install.do_check_links(ctx) == 0
@@ -2500,30 +2369,30 @@ def test_check_links_absent_declared_dir_is_silent(home, managed_repo, capsys):
     assert "unmanaged (" not in capsys.readouterr().out
 
 
-def test_check_links_declared_dir_inherits_harness_from_its_rows(
+def test_check_links_declared_dir_inherits_platform_from_its_rows(
     home, managed_repo, capsys
 ):
-    """Scoping the run to claude must not audit a pi-only directory."""
-    wire_ctx = check_links_ctx(home, managed_repo, harnesses=("pi",))
+    """A Linux run must not audit a directory only mac rows target."""
+    wire_ctx = check_links_ctx(home, managed_repo)
     wire_check_links(wire_ctx, ("ext/one.ts", "~/.pi/agent/extensions/one.ts"))
     (home / ".pi/agent/extensions/stray.ts").write_text("not ours\n")
 
-    claude_only = check_links_ctx(home, managed_repo, harnesses=("claude",))
+    linux = check_links_ctx(home, managed_repo)
     capsys.readouterr()
-    assert install.do_check_links(claude_only) == 0
+    assert install.do_check_links(linux) == 0
     assert "unmanaged (" not in capsys.readouterr().out
 
-    with_pi = check_links_ctx(home, managed_repo, harnesses=("claude", "pi"))
+    mac = check_links_ctx(home, managed_repo, system="Darwin")
     capsys.readouterr()
-    assert install.do_check_links(with_pi) == 1
+    assert install.do_check_links(mac) == 1
     assert "unmanaged (1)" in capsys.readouterr().out
 
 
-def test_check_links_unharnessed_declared_dir_audited_under_any_harness(
+def test_check_links_ungated_declared_dir_audited_on_any_platform(
     home, managed_repo, capsys
 ):
-    """A declared directory whose rows carry no harness is always in scope."""
-    ctx = check_links_ctx(home, managed_repo, harnesses=("copilot",))
+    """A declared directory whose rows carry no gate is always in scope."""
+    ctx = check_links_ctx(home, managed_repo)
     wire_check_links(ctx, ("scripts/one.py", "~/.claude/scripts/one.py"))
     (home / ".claude/scripts/stray.py").write_text("not ours\n")
     capsys.readouterr()
@@ -2536,7 +2405,7 @@ def test_check_links_unharnessed_declared_dir_audited_under_any_harness(
 def test_check_links_skips_directories_and_junk_in_declared_dir(
     home, managed_repo, capsys
 ):
-    ctx = check_links_ctx(home, managed_repo, harnesses=("claude",))
+    ctx = check_links_ctx(home, managed_repo)
     wire_check_links(ctx, ("scripts/one.py", "~/.claude/scripts/one.py"))
     scripts = home / ".claude/scripts"
     (scripts / ".ruff_cache").mkdir()
@@ -2555,7 +2424,7 @@ def test_check_links_reports_unreadable_declared_dir(home, managed_repo, capsys)
     if os.geteuid() == 0:
         pytest.skip("root can read a 000 directory, so the fault cannot occur")
 
-    ctx = check_links_ctx(home, managed_repo, harnesses=("claude",))
+    ctx = check_links_ctx(home, managed_repo)
     wire_check_links(ctx, ("scripts/one.py", "~/.claude/scripts/one.py"))
     scripts = home / ".claude/scripts"
     mode = scripts.stat().st_mode
@@ -2968,6 +2837,33 @@ def test_plain_install_auto_removes_orphaned_symlink_and_prints_it(
     assert ctx.display(dest) in out
 
 
+def test_auto_cleanup_keeps_a_real_file_that_replaced_a_recorded_link(
+    home, dir_repo, offline_install, capsys
+):
+    """A recorded link later replaced by a real file is no longer ours.
+
+    Retiring a row whose live file the tool itself rewrites (Codex's
+    config.toml) means turning the link into a regular file first. The next
+    run must leave that content in place and only forget the record.
+    """
+    root = dir_repo / "local" / "claude" / "commands"
+    (root / "foo.md").write_text("foo\n")
+    ctx = dir_repo_ctx(home, dir_repo)
+    install.run_install(ctx, [dir_true_spec()])
+    dest = home / ".claude" / "commands" / "foo.md"
+    dest.unlink()
+    dest.write_text("materialized\n")
+
+    (root / "foo.md").unlink()
+    capsys.readouterr()
+    install.run_install(ctx, [dir_true_spec()])
+
+    out = capsys.readouterr().out
+    assert dest.read_text() == "materialized\n"
+    assert created(ctx) == []
+    assert "removed orphaned symlink" not in out
+
+
 def test_auto_cleanup_leaves_broken_source_entries_alone(
     home, dir_repo, offline_install
 ):
@@ -2990,19 +2886,16 @@ def test_auto_cleanup_leaves_broken_source_entries_alone(
     broken_dest = home / ".claude" / "other.md"
     assert not orphan_dest.exists(), "orphaned entry should have been cleaned up"
     assert broken_dest.is_symlink(), "still-known (broken-source) entry must survive"
-    assert created(ctx) == [
-        e for e in created(ctx) if e["dest"] == str(broken_dest)
-    ]
+    assert created(ctx) == [e for e in created(ctx) if e["dest"] == str(broken_dest)]
 
 
 def test_auto_cleanup_never_deletes_a_destination_another_tool_has_claimed(
     home, offline_install
 ):
-    """2026-09-07 incident: install-with-agent-toolkit.sh runs agent-toolkit's
-    installer, then dotfiles' second. When dotfiles' own links.toml no
-    longer produces a destination agent-toolkit's installer just claimed
-    moments earlier in the same run, orphan-cleanup must leave that live
-    symlink alone -- it belongs to whoever claimed it, not to dotfiles'
+    """2026-09-07 incident: a destination dotfiles once linked was handed to
+    agent-toolkit, whose installer re-linked it. When dotfiles' own
+    links.toml no longer produces a destination another installer has since
+    claimed, orphan-cleanup must leave that live symlink alone -- it belongs to whoever claimed it, not to dotfiles'
     stale manifest history."""
     src = REPO_ROOT / "shell" / "agent-tools.zsh"
     dest_rel = "~/.claude/scripts/some-shared-script.py"
@@ -3070,22 +2963,22 @@ def test_neovim_lua_guards_present():
     assert "local uv = vim.uv or vim.loop" in lazy_lua
 
 
-def test_auto_cleanup_survives_a_different_harness_selected(
+def test_auto_cleanup_survives_a_run_the_row_is_gated_off(
     home, dir_repo, offline_install
 ):
-    """Proves the all-harness view: an unselected harness's row is not orphaned."""
+    """Proves the all-rows view: a row gated off this run is not orphaned."""
     root = dir_repo / "local" / "claude" / "commands"
     (root / "foo.md").write_text("foo\n")
-    specs = [dir_true_spec(harness="claude")]
-    ctx = dir_repo_ctx(home, dir_repo, harnesses=("claude",))
+    specs = [dir_true_spec(platform="linux")]
+    ctx = dir_repo_ctx(home, dir_repo)
     install.run_install(ctx, specs)
     dest = home / ".claude" / "commands" / "foo.md"
     assert dest.is_symlink()
 
-    other_harness_ctx = dir_repo_ctx(home, dir_repo, harnesses=("opencode",))
-    install.run_install(other_harness_ctx, specs)
+    mac_ctx = dir_repo_ctx(home, dir_repo, system="Darwin")
+    install.run_install(mac_ctx, specs)
 
-    assert dest.is_symlink(), "a claude-only row must survive an opencode-only run"
+    assert dest.is_symlink(), "a linux-only row must survive a mac run"
     assert len(created(ctx)) == 1
 
 
@@ -3224,8 +3117,6 @@ def test_check_links_dir_true_cross_checkout_uses_relative_path(
 
 def _tasklist(stdout: str) -> subprocess.CompletedProcess[str]:
     return subprocess.CompletedProcess(args=[], returncode=0, stdout=stdout, stderr="")
-
-
 
 
 # ── links record ──────────────────────────────────────────────────────────────

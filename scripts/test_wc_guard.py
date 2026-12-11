@@ -23,12 +23,12 @@ from unittest.mock import patch
 
 import pytest
 
-sys.path.insert(0, str(Path(__file__).parent.parent.parent / "scripts"))
+sys.path.insert(0, str(Path(__file__).parent))
 import watchcommit  # noqa: E402
 
 pytestmark = pytest.mark.allow_real_subprocess
 
-WC_GUARD = Path(__file__).parent.parent.parent / "scripts" / "wc-guard"
+WC_GUARD = Path(__file__).parent / "wc-guard"
 
 
 class WcGuardTestCase(unittest.TestCase):

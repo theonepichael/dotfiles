@@ -8,9 +8,6 @@
 #   src              (required) repo-relative path to link from.
 #   dest             (required) destination path; a leading `~/` is expanded
 #                    against the invoking user's home at load time.
-#   harness          (optional) only linked when this harness is named in
-#                    --harness: claude, copilot, opencode, agy, or pi. Absent
-#                    = linked regardless of harness selection.
 #   platform         (optional) "mac" or "linux". Absent = both.
 #   wsl              (optional) "exclude" to skip the entry under WSL,
 #                    "only" to restrict it to WSL. Absent = neither matters.
@@ -36,14 +33,10 @@
 # Order is preserved: entries are processed top to bottom, so the install
 # output reads in this order.
 #
-# Not here, because they need more than a static mapping — see install.py:
-#   * ~/.pi/agent/settings.json is copied once with drift reporting, never
-#     symlinked (Pi rewrites it in place, which would silently detach a
-#     symlink). ~/.claude/settings.json and ~/.config/opencode/opencode.jsonc
-#     are agent-toolkit's installer's job now, not dotfiles' — this repo
-#     doesn't seed or own either.
-#   * The WSL VS Code destination (Windows-side AppData), derived at run
-#     time as described above.
+# Not here, because it needs more than a static mapping — see install.py:
+# the WSL VS Code destination (Windows-side AppData), derived at run time as
+# described above. Agent harness files (instructions, settings, skills, hooks)
+# are not here either: agent-toolkit's installer provisions every harness.
 
 # ── [[managed_dir]] ───────────────────────────────────────────────────────
 #
@@ -68,10 +61,9 @@
 #     legitimately hand-written.
 #
 # These rows carry no gating fields of their own: a directory inherits the
-# harness/platform/wsl/profile scoping of the [[link]] rows inside it, so
-# --harness=claude does not audit a pi-only directory.
+# platform/wsl/profile scoping of the [[link]] rows inside it.
 
-# ── common (both platforms, every harness) ───────────────────────────────
+# ── common (both platforms) ─────────────────────────────────────────
 
 [[link]]
 src = "vim/.vimrc"
@@ -106,165 +98,18 @@ src = "herdr/config.toml"
 dest = "~/.config/herdr/config.toml"
 
 
-# ── Claude Code wiring ───────────────────────────────────────────────────
+# ── personal agent instructions ──────────────────────────────────────────
+# This machine's own layer on agent-toolkit's shared instructions. dotfiles
+# only keeps it under version control; agent-toolkit's install.py reads it
+# through this link and composes it after its core into every harness's
+# global instructions file. agent-toolkit provisions every harness; dotfiles
+# links no file it manages. Never on work hardware:
+# with no overlay there, agent-toolkit links its bare core instead.
 
 [[link]]
-src = "claude/global-instructions.md"
-dest = "~/.claude/CLAUDE.md"
-harness = "claude"
-
-# backlog-item orchestrates grill-me/second-opinion via each harness's native
-# skill mechanism. opencode and Copilot CLI have ports; agy remains unported
-# (description-match-only activation, mid-run delegation uncertain).
-[[link]]
-src = "claude/output-styles/PlainEngineer.md"
-dest = "~/.claude/output-styles/PlainEngineer.md"
-harness = "claude"
-
-
-# ── shared scripts ───────────────────────────────────────────────────────
-# Needed by Claude Code's hooks AND Copilot's AND opencode's hooks/skills
-# (opencode's own dashboard.md/grill-me.md commands call these same paths),
-# so these stay linked regardless of which harness(es) are selected.
-
-# dotfiles_cli_common.py stays in this repo's own claude/scripts/ tree --
-# install.py imports it from its own checkout (repo-relative, not
-# symlink-relative -- see install.py's own sys.path.insert comment). It gets
-# no [[link]] row (2026-09-07): toolkit scripts' live symlinks are
-# agent-toolkit's to own, and install-with-agent-toolkit.sh always runs
-# dotfiles' installer second -- a stale row here would silently reclaim the
-# destination back from agent-toolkit on every wrapper run, exactly the
-# incident test/test_link_ownership_boundary.py now catches. Only
-# gen_core_instructions.py is genuinely dotfiles-authored and keeps its row.
-[[link]]
-src = "claude/scripts/gen_core_instructions.py"
-dest = "~/.claude/scripts/gen_core_instructions.py"
-
-# Pre-tool guard shared by all five harnesses: refuses a write into a repo's
-# main checkout while a backlog item for that repo is in progress, and warns
-# when a worktree's base is behind origin/main. Each harness has a thin
-# adapter; the verdict logic lives only here.
-# ── GitHub Copilot CLI wiring ────────────────────────────────────────────
-# claude/global-instructions.md is deliberately the same file on both sides — the
-# backlog/pending-items workflow prose is tool-agnostic, so there is no
-# separate Copilot instructions file to maintain.
-
-[[link]]
-src = "claude/global-instructions.md"
-dest = "~/.copilot/copilot-instructions.md"
-harness = "copilot"
-
-# The sessionStart hook is bash-only, so it is wired only on macOS/Linux
-# (two same-destination platform entries, the same mutually-exclusive
-# pattern as the VS Code entries below). It is deliberately not installed
-# on Windows, where the bash handler would not dispatch.
-# Same bash-only, mac/linux-only wiring as session-start.json above. Runs
-# ruff format + ruff check --fix on any .py file the create/edit tools
-# touch, inside a uv/ruff project (detected by walking up for
-# pyproject.toml) -- same mechanism as the Claude Code PostToolUse hook.
-# preToolUse guard. Probed 2026-09-01: Copilot honours the hook's EXIT CODE
-# only -- a JSON deny verdict on exit 0 was ignored and the write went through
-# -- and it surfaces no reason to the model beyond "hook exited with code 2".
-# Details in copilot/CLAUDE_CODE_PARITY.md.
-# ── opencode ─────────────────────────────────────────────────────────────
-# AGENTS.md is intentionally unmanaged: opencode reads ~/.claude/CLAUDE.md
-# directly as a global fallback, so a second copy of the same content under
-# another path buys nothing but a duplicated file in every session's context.
-#
-# Two different questions, and conflating them produced a wrong "correction"
-# here on 2026-08-30 that was reverted on 2026-08-31:
-#   * PROJECT-level discovery targets AGENTS.md only. A CLAUDE.md sitting in
-#     a project directory is never loaded. Probed against opencode 1.18.25
-#     with a fixture repo holding both filenames at a root and a subdirectory,
-#     each with a distinct token: only the AGENTS.md tokens came back.
-#   * GLOBAL instructions still come from ~/.claude/CLAUDE.md. Probed the
-#     same day by shadow-HOME bisection from a cwd with no AGENTS.md anywhere
-#     up the tree: a HOME without .claude lost the content, and symlinking
-#     .claude back in restored it.
-# The first result does not imply the second. The 2026-08-30 edit assumed it
-# did, declared the fallback dead, and added a redundant link here.
-# See opencode/CLAUDE_CODE_PARITY.md §1.
-
-# backlog-item delegates planning/critique through opencode's native skill
-# tool, which only loads SKILL.md files — commands are invisible to it.
-# These are the model-invoked copies of the two protocols; the user-typed
-# /grill-me and /second-opinion commands above stay for muscle memory.
-# tool.execute.after plugin -- runs ruff format + ruff check --fix on any
-# .py file the edit/write tools touch, inside a uv/ruff project. Same
-# mechanism as the Claude Code/Copilot/agy PostToolUse hooks; opencode's
-# analog is a TypeScript plugin, not a declarative JSON hook (see
-# opencode/CLAUDE_CODE_PARITY.md §5).
-# tool.execute.before guard. opencode can throw or return and has nothing in
-# between, so a "warn" verdict degrades to a silent allow here -- R3 is not
-# surfaced on this harness.
-# ── agy (Google Antigravity CLI, Gemini-backed) ──────────────────────────
-# agy specifically looks for ~/.gemini/GEMINI.md and reads no CLAUDE.md at
-# all, so it needs a real link of its own. Skills live under
-# the current post-migration global path ~/.gemini/antigravity-cli/skills/,
-# NOT the legacy bare ~/.gemini/skills/ — see agy/CLAUDE_CODE_PARITY.md.
-
-[[link]]
-src = "claude/global-instructions.md"
-dest = "~/.gemini/GEMINI.md"
-harness = "agy"
-
-# Standalone hooks.json is discovered from ~/.gemini/config/hooks.json --
-# a DIFFERENT root than skills (~/.gemini/antigravity-cli/skills/ above).
-# Confirmed empirically: ~/.gemini/antigravity-cli/hooks.json and a
-# plugins/<name>/hooks.json under that same root were both silently
-# ignored at runtime despite `agy plugin validate` accepting the plugin
-# shape; only ~/.gemini/config/hooks.json actually fired. See
-# agy/CLAUDE_CODE_PARITY.md for the full probe record.
-# ── Pi ───────────────────────────────────────────────────────────────────
-# Pi looks specifically under ~/.pi/agent/ for its global instructions file
-# (AGENTS.md, with CLAUDE.md read as a fallback name). It has no fallback to
-# ~/.claude/CLAUDE.md, so it needs a real link of its own, same as agy's
-# GEMINI.md link above. (opencode needs no such link -- it reads
-# ~/.claude/CLAUDE.md directly.) Symlinked as AGENTS.md, not
-# CLAUDE.md, since the doc names AGENTS.md first when both are considered
-# for a directory. See pi/CLAUDE_CODE_PARITY.md §1.
-#
-# pi/skills/ holds all 8 skills generated by claude/scripts/gen_skills.py
-# (dashboard, grill-me, backlog-item, make-skill, spec, standup, to-tickets)
-# and claude/scripts/gen_second_opinion.py (second-opinion). pi/settings.json
-# (copy-once seeded by install.py, not a plain link; see the top-of-file
-# comment above) has no `skills` key -- all 8 are found purely through Pi's
-# default, always-on scan of ~/.pi/agent/skills/, which this dir=true row
-# symlinks straight to pi/skills/. An earlier `skills` array that listed
-# pi/skills explicitly caused double-discovery (every skill resolving at
-# two paths and colliding with itself); never reintroduce it. See
-# pi/CLAUDE_CODE_PARITY.md §3.
-
-[[link]]
-src = "claude/global-instructions.md"
-dest = "~/.pi/agent/AGENTS.md"
-harness = "pi"
-
-# ── Codex CLI (OpenAI) ────────────────────────────────────────────────────
-# Codex looks specifically at ~/.codex/AGENTS.md for global instructions,
-# same as agy's GEMINI.md and Pi's AGENTS.md above -- no fallback to
-# ~/.claude/CLAUDE.md, so it needs a real link of its own. This is the 5th
-# personal-overlay destination (agent-toolkit's own links.toml already
-# symlinks its generic claude/CORE_INSTRUCTIONS.md straight to this same
-# path for a standalone coworker install; this row is what composes this
-# machine's personal-policy overlay on top of it instead). See
-# agent-toolkit's MIGRATION.md ("What done looks like") for why this stays
-# dotfiles-owned rather than moving to agent-toolkit.
-
-[[link]]
-src = "claude/global-instructions.md"
-dest = "~/.codex/AGENTS.md"
-harness = "codex"
-
-[[link]]
-src = "codex/config.toml"
-dest = "~/.codex/config.toml"
-harness = "codex"
-
-[[link]]
-src = "codex/rules/default.rules"
-dest = "~/.codex/rules/default.rules"
-harness = "codex"
+src = "agent/personal-instructions.md"
+dest = "~/.agent-toolkit/personal-instructions.md"
+profile_exclude = ["work"]
 
 
 # ── watchcommit (personal machines only) ─────────────────────────────────
@@ -294,7 +139,7 @@ platform = "mac"
 profile_exclude = ["work"]
 
 [[link]]
-src = "claude/scripts/watchcommit_activity.py"
+src = "scripts/watchcommit_activity.py"
 dest = "~/.claude/scripts/watchcommit_activity.py"
 profile_exclude = ["work"]
 

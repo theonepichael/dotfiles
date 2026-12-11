@@ -1,15 +1,11 @@
 # AGENTS.md — this repo
 
 Project-specific pointers for agents working *in* this repo. Not to be
-confused with `claude/global-instructions.md`: that file is the user's
-global, cross-project instructions — authored here, then symlinked out to
-`~/.claude/CLAUDE.md`, `~/.copilot/copilot-instructions.md`,
-`~/.gemini/GEMINI.md`, `~/.pi/agent/AGENTS.md` (see `links.toml`), and read
-directly by opencode as its own global fallback. These symlink destinations
-stay dotfiles-owned by design, not as unmigrated leftovers from the
-agent-toolkit split — see agent-toolkit's `MIGRATION.md` ("What done looks
-like") for why the personal-policy overlay composition lives here while
-everything else (scripts, skills, commands) resolves to agent-toolkit.
+confused with `agent/personal-instructions.md`: that file is the user's
+personal layer on the global, cross-project instructions. dotfiles links it
+to `~/.agent-toolkit/personal-instructions.md`, and agent-toolkit's installer
+composes it after its core into every harness's global instructions file.
+dotfiles provisions no harness itself.
 General workflow conventions (backlog via `work_tracker.py`, git
 worktree-first policy, verification standards, etc.) are already loaded from
 there — this file doesn't repeat them, only points at what's specific to
@@ -33,13 +29,8 @@ not the rules themselves; the mechanics stay in the directory file.
 - **`test/`** — every test runs under a sandboxed `HOME` with real
   subprocess calls and production-path writes blocked. Read
   `test/AGENTS.md` before writing one.
-- **`claude/`** — personal policy composition and instruction overlay
-  sources (the core is read live from agent-toolkit, never copied here;
-  `global-instructions.md` is generated). See `claude/AGENTS.md`.
-- **`claude/scripts/`** — standard library only, and the module docstrings
-  are generated source, not commentary. See `claude/scripts/AGENTS.md`.
-- **`scripts/`** — repo-maintenance entrypoints, not harness-runtime code.
-  See `scripts/AGENTS.md`.
+- **`scripts/`** — watchcommit and repo-maintenance entrypoints, standard
+  library only. See `scripts/AGENTS.md`.
 
 ## The `AGENTS.md` + `CLAUDE.md` convention
 

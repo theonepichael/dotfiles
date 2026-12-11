@@ -4,22 +4,18 @@
 
 ## Responsibilities & Boundary
 
-Repo-maintenance entrypoints run directly by the user or installer — not
-harness-runtime code. None of these scripts have a `links.toml` entry or get
-installed into harness config directories.
+The watchcommit daemon and its helpers (`watchcommit.py`, `wc-guard`,
+`watchcommit_activity.py`), repo-maintenance entrypoints, and
+`dotfiles_cli_common.py`, which `install.py` imports from this directory.
+The daemon pieces are linked out by `links.toml`; the rest run in place.
 
 ## Hazards & Signposts
 
-- `install-with-agent-toolkit.sh` must be used for installations on this dual-checkout
-  machine. It exports `AGENT_TOOLKIT_INSTALL_WRAPPER` to run agent-toolkit first and
-  dotfiles second, guaranteeing that dotfiles' composed `global-instructions.md`
-  always asserts the personal overlay across all harnesses. Direct unwrapped calls to
-  `agent-toolkit/install.py` are blocked.
-- Its flag routing table (`SHARED_FLAGS`, `AGENT_TOOLKIT_ONLY_FLAGS`,
-  `DOTFILES_ONLY_FLAGS`, `REFUSED_FLAGS`) must classify every flag either installer
-  declares. Adding a flag to either `install.py` fails
-  `claude/scripts/test_install_with_agent_toolkit.py`'s drift test until it is listed
-  there. A one-sided flag must be zero-argument with no short alias, or be refused.
+- `dotfiles_cli_common.py` is imported by `install.py` and by
+  `test/test_link_ownership_boundary.py` through a `sys.path` insert of this
+  directory. Moving it breaks both.
+- The `test_*.py` files here are colocated standard-library `unittest`
+  tests; see `test/AGENTS.md`'s "Two tiers" section.
 
 ## Local Conventions
 

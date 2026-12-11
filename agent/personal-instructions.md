@@ -1,10 +1,10 @@
 ## Personal Policy
 
 <!-- This user's own configuration, layered on top of agent-toolkit's
-     claude/CORE_INSTRUCTIONS.md. Composed by
-     claude/scripts/gen_core_instructions.py into the final
-     claude/global-instructions.md that's actually symlinked to every
-     harness. Never synced to agent-toolkit. -->
+     claude/CORE_INSTRUCTIONS.md. dotfiles links this file to
+     ~/.agent-toolkit/personal-instructions.md; agent-toolkit's install.py
+     composes it after the core into every harness's global instructions
+     file. Never synced to agent-toolkit. -->
 
 ### MCP configuration note
 
@@ -33,16 +33,12 @@ on; keep the two in sync if that prefix ever changes.
 
 ### Installing agent-toolkit changes on this machine
 
-Where agent-toolkit's docs or skills say to run `./install.sh` or
-`python3 install.py` (e.g. after merging a skill change), run
-`~/dotfiles/scripts/install-with-agent-toolkit.sh --harness=all` instead.
-Run directly, agent-toolkit's installer skips the core-instructions links while
-`~/dotfiles` is present; the wrapper runs both installers in order and
-recomposes this overlay into every harness. Never set
-`AGENT_TOOLKIT_INSTALL_WRAPPER=1` yourself to get past that skip. The
-wrapper refuses `--rollback`, `--check-links`, `--uninstall`, `--wipe` and
-the other uninstall flags; for those, run the one repo's `install.py` you
-mean directly.
+Run agent-toolkit's own installer as its docs and skills say
+(`python3 install.py --harness=all` from the agent-toolkit checkout). It
+composes this overlay into every harness itself, so an edit to this file
+also needs that install run to take effect. dotfiles' `./install.sh` touches
+no harness file. On a new machine run it first, since agent-toolkit composes
+the overlay only once dotfiles has linked it; after that, either order works.
 
 ### Git: personal-project bundling preference
 

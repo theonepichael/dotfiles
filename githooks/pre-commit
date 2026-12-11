@@ -1,12 +1,23 @@
 #!/usr/bin/env bash
-# Refuse a commit on a protected branch (see githooks-global/lib/no-commit-on-main.sh).
+# Refuse a commit on a protected branch, using agent-toolkit's
+# no-commit-on-main lib.
 set -uo pipefail
 
-repo_root="$(git rev-parse --show-toplevel)"
-
-# Path resolution: this lib lives under githooks-global/, a different
-# directory than this script, so $(dirname "$0")-relative sourcing would
-# resolve to the wrong place -- use repo_root instead, same as every other
-# path below.
-source "$repo_root/githooks-global/lib/no-commit-on-main.sh"
+# This repo sets a local core.hooksPath (githooks/), which shadows the global
+# hooks path, so agent-toolkit's global pre-commit never runs here. Source its
+# lib instead. agent-toolkit's installer owns the global core.hooksPath and
+# points it at its githooks-global/ directory, so that setting is where the
+# lib lives. Missing either one means the protection is absent: refuse the
+# commit rather than let a commit to main through silently.
+# --type=path expands a leading ~ the way git itself does for this setting.
+hooks_dir="$(git config --global --type=path --get core.hooksPath)"
+lib="${hooks_dir:+$hooks_dir/lib/no-commit-on-main.sh}"
+if [ -z "$lib" ] || [ ! -f "$lib" ]; then
+  echo "pre-commit: agent-toolkit's no-commit-on-main.sh not found" >&2
+  echo "  (global core.hooksPath: ${hooks_dir:-unset})" >&2
+  echo "  run agent-toolkit's install.py, then commit again" >&2
+  exit 1
+fi
+# shellcheck source=/dev/null # resolved at run time from the global hooks path
+source "$lib"
 refuse_if_protected_branch || exit $?

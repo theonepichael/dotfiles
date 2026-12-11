@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""install.py — dotfiles + AI-harness provisioner for macOS and Linux/WSL.
+"""install.py — dotfiles provisioner for macOS and Linux/WSL.
+
+Agent harnesses (Claude Code, Copilot, opencode, agy, Pi, Codex) are not
+provisioned here: agent-toolkit's installer owns every harness file.
 
 Ported from the zsh ``install.sh`` this repo used through mid-2026; the
 shell script is now a thin bootstrap that locates a Python 3.12+ and execs
@@ -43,15 +46,14 @@ import sys
 import tempfile
 import tomllib
 from collections.abc import Callable, Iterator, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import NoReturn
 
-sys.path.insert(0, str(Path(__file__).resolve().parent / "claude" / "scripts"))
+sys.path.insert(0, str(Path(__file__).resolve().parent / "scripts"))
 
 import dotfiles_cli_common as cli_common  # noqa: E402 — sibling dir inserted above
 
-VALID_HARNESSES = ("claude", "copilot", "opencode", "agy", "pi", "codex")
 VALID_PROFILES = ("personal", "work")
 
 # Pinned rather than "latest" so every machine ends up with byte-identical
@@ -126,33 +128,24 @@ CAPS_LOCK_TO_ESCAPE = [
 ]
 
 USAGE = """\
-usage: ./install.sh --harness=<claude,copilot,opencode,agy,pi,codex>[,...]|all [--profile=personal|work] [--force] [--dry-run] [--no-nvim-pin] [--reseed | --adopt] [--quiet | --verbose]
-       ./install.sh --check-links [--harness=...] [--profile=personal|work] [--quiet | --verbose]
+usage: ./install.sh [--profile=personal|work] [--force] [--dry-run] [--no-nvim-pin] [--reseed | --adopt] [--quiet | --verbose]
+       ./install.sh --check-links [--profile=personal|work] [--quiet | --verbose]
+
+  Agent harnesses are not provisioned here: agent-toolkit's installer owns
+  every harness file. On a new machine run this one first: agent-toolkit
+  composes the personal overlay only once it is linked. After that, either
+  order works.
 
   --quiet, -q   suppress non-essential output
   --verbose, -v emit extra diagnostic messages to stderr
-  --harness   required for an install run; --check-links accepts it to
-              scope which entries apply.
-              Comma-separated, at least one of:
-              claude, copilot, opencode, agy, pi, codex. Or all, alone: every
-              harness (--profile=work leaves out opencode). No default — every
-              run must state its intent explicitly. Purely additive: omitting a harness
-              you previously selected does NOT uninstall or clean it up,
-              it just skips re-provisioning it this run. Removal is manual
-              cleanup.
   --profile   personal (default) or work. Controls machine-level concerns:
-              excludes every personal-only managed service (watchcommit),
-              excludes personal API-key setup, seeds
-              tightened settings where a profile-specific variant exists
-              (settings.work.json), and excludes opencode entirely — it is
-              never installed on a work machine, regardless of --harness.
-              Otherwise never restricts which harness(es) you can choose —
-              --profile=work --harness=claude is honored as stated.
+              excludes every personal-only managed service (watchcommit)
+              and personal API-key setup.
   --force     override the work-profile guard on a machine previously
               provisioned with --profile=work
   --dry-run   print what every step would do without doing it: no packages
               installed, no files written/symlinked/removed. Detection (what's already installed, which
-              profile/harness branches apply) still runs for real, so the
+              profile branches apply) still runs for real, so the
               preview reflects actual machine state.
   --no-nvim-pin  Linux only. By default, _install_neovim_fallback always
               ends up with ~/.local/bin/nvim pinned to
@@ -163,20 +156,16 @@ usage: ./install.sh --harness=<claude,copilot,opencode,agy,pi,codex>[,...]|all [
               only installed when the neovim on PATH is missing, too old,
               or has a broken runtime; a distro package that's merely
               "good enough" is left alone rather than overridden.
-  --reseed    force an overwrite of drifted copy-once seeds (VS Code
-              settings.json/keybindings.json, Claude Code settings.json,
-              opencode.jsonc, Pi settings.json) with the repo's current
+  --reseed    force an overwrite of drifted copy-once seeds (the WSL VS Code
+              settings.json/keybindings.json) with the repo's current
               version, instead of only reporting drift. The pre-existing
               file is moved to <name>.bak first; if a <name>.bak already
               exists the reseed is skipped until you remove or rename it.
   --adopt     copy every drifted live copy-once seed back into the repository
-              (the reverse of --reseed), scoped to the selected harnesses and
-              WSL VS Code files. The repo seed must be tracked and clean;
-              adoption creates no backup and leaves the seed
-              dirty by design, so commit it before adopting another edit.
-              Missing live files are left missing. Empty, unreadable, dirty,
-              untracked, or unparseable opencode.jsonc files are skipped;
-              live opencode allowlist bypasses are refused. Cannot be combined
+              (the reverse of --reseed): the WSL VS Code files. The repo seed
+              must be tracked and clean; adoption creates no backup and leaves
+              the seed dirty by design, so commit it before adopting another
+              edit. Missing live files are left missing. Cannot be combined
               with --reseed or --check-links.
   --check-links
               audit the live symlinks against links.toml and exit. Strictly
@@ -192,11 +181,8 @@ usage: ./install.sh --harness=<claude,copilot,opencode,agy,pi,codex>[,...]|all [
               exclusive via a [[managed_dir]] row, that no [[link]] row
               produces) — none of which a plain re-run surfaces, since
               symlink() happily creates a dangling link and never revisits
-              a dest that links.toml stopped mentioning. --harness and
-              --profile scope which entries are considered; with no
-              --harness, every harness's entries are checked, which cannot
-              produce false positives because every bucket requires the
-              destination to already exist on disk. Links pointing at the
+              a dest that links.toml stopped mentioning. --profile scopes
+              which entries are considered. Links pointing at the
               same file in a different checkout of this repo — the normal
               state of affairs when auditing from a worktree — are
               collapsed into a single informational note instead of one
@@ -212,12 +198,9 @@ usage: ./install.sh --harness=<claude,copilot,opencode,agy,pi,codex>[,...]|all [
               non-empty, 2 if links.toml itself cannot be read.
 
 Examples:
-  ./install.sh --harness=claude
-  ./install.sh --profile=work --harness=copilot
-  ./install.sh --harness=claude,opencode
-  ./install.sh --harness=claude,agy
-  ./install.sh --harness=all            # every harness
-  ./install.sh --dry-run --harness=claude
+  ./install.sh
+  ./install.sh --profile=work
+  ./install.sh --dry-run
   ./install.sh --check-links            # read-only symlink audit
   ./install.sh --check-links --report-uninstalled  # also flag never-installed links
 
@@ -374,7 +357,6 @@ class LinksRecord:
 class Options:
     """Validated command-line options for one invocation."""
 
-    harnesses: tuple[str, ...] = ()
     profile: str = "personal"
     force: bool = False
     dry_run: bool = False
@@ -417,10 +399,6 @@ class Context:
     @property
     def is_linux(self) -> bool:
         return self.system == "Linux"
-
-    def has_harness(self, name: str) -> bool:
-        """Return whether ``name`` was named in ``--harness`` this run."""
-        return name in self.opts.harnesses
 
     def display(self, path: Path) -> str:
         """Render ``path`` with the home directory shortened back to ``~``."""
@@ -499,18 +477,6 @@ def parse_args(argv: Sequence[str]) -> Options:
     parser = _Parser(add_help=False, allow_abbrev=False)
     cli_common.add_verbosity_args(parser)
     parser.add_argument("--profile", default="personal")
-    # append, not store: --harness=claude --harness=copilot must accumulate
-    # both, not silently drop the first on the second flag.
-    parser.add_argument(
-        "--harness",
-        action="append",
-        default=[],
-        help=(
-            "comma-separated harnesses to provision (claude, copilot, opencode, "
-            "agy, pi, codex), or all: every harness, minus opencode under "
-            "--profile=work"
-        ),
-    )
     parser.add_argument("--force", action="store_true")
     parser.add_argument("--dry-run", dest="dry_run", action="store_true")
     parser.add_argument("--no-nvim-pin", dest="no_nvim_pin", action="store_true")
@@ -537,75 +503,22 @@ def parse_args(argv: Sequence[str]) -> Options:
     if args.profile not in VALID_PROFILES:
         _fail(f"invalid --profile: {args.profile} (must be personal or work)")
 
-    harness_set = bool(args.harness)
-    harnesses: list[str] = []
-    for flag_value in args.harness:
-        harnesses.extend(flag_value.split(","))
-
-    # An empty --harness= (stray trailing comma, or a copy-paste mistake)
-    # gets its own message, checked ahead of the unknown-harness loop below —
-    # otherwise it would be reported as an "unknown harness" with a blank name.
-    for harness in harnesses:
-        if not harness:
-            _fail("--harness has an empty value — check for a stray comma")
-
-    # `all` stands alone: checked before the unknown-name loop so all,bogus
-    # names the mix, while all,all is still just all. Unlike agent-toolkit's
-    # installer, this one has no CLI check, so `all` is every harness.
-    harness_all = "all" in harnesses
-    if harness_all and any(harness != "all" for harness in harnesses):
-        _fail("--harness=all cannot be combined with other harness names")
-
-    for harness in harnesses:
-        if harness != "all" and harness not in VALID_HARNESSES:
-            _fail(
-                f"unknown harness: {harness} "
-                "(must be claude, copilot, opencode, agy, pi, and/or codex, or all)"
-            )
-
-    # opencode never belongs on a work machine, full stop — not "tightened
-    # settings," excluded entirely, the same way watchcommit is. Naming it is
-    # refused; `all` just leaves it out.
-    if args.profile == "work" and "opencode" in harnesses:
-        _fail("--harness=opencode is not allowed with --profile=work")
-    if harness_all:
-        harnesses = [
-            harness
-            for harness in VALID_HARNESSES
-            if not (args.profile == "work" and harness == "opencode")
-        ]
-
     if args.adopt and args.reseed:
         _fail("--adopt and --reseed cannot be used together")
 
-    # --check-links is a read-only audit, so it tolerates the two flags that
-    # scope *which* links.toml entries it considers (--harness, --profile).
+    # --check-links is a read-only audit, so it tolerates the one flag that
+    # scopes *which* links.toml entries it considers (--profile).
     # Everything else either mutates the machine or previews a mutation, and
     # would be silently ignored here.
     if args.check_links and (
         args.force or args.reseed or args.adopt or args.no_nvim_pin or args.dry_run
     ):
-        _fail("--check-links must be used alone, apart from --harness and --profile")
+        _fail("--check-links must be used alone, apart from --profile")
 
     if args.report_uninstalled and not args.check_links:
         _fail("--report-uninstalled can only be used with --check-links")
 
-    if not args.check_links and not harness_set:
-        _fail(
-            "no --harness specified — pass at least one of: "
-            "claude, copilot, opencode, agy, pi, codex, or all",
-            show_usage=True,
-        )
-
-    # Deduplicate while preserving first-seen order: --harness=claude,claude
-    # is a typo, not a request to wire claude twice.
-    seen: list[str] = []
-    for harness in harnesses:
-        if harness not in seen:
-            seen.append(harness)
-
     return Options(
-        harnesses=tuple(seen),
         profile=args.profile,
         force=args.force,
         dry_run=args.dry_run,
@@ -1269,14 +1182,13 @@ class LinkSpec:
 
     src: str
     dest: str
-    harness: str | None = None
     platform: str | None = None
     wsl: str | None = None
     profile_exclude: tuple[str, ...] = ()
     dir: bool = False
 
 
-_LINK_FIELDS = {"src", "dest", "harness", "platform", "wsl", "profile_exclude", "dir"}
+_LINK_FIELDS = {"src", "dest", "platform", "wsl", "profile_exclude", "dir"}
 
 
 @dataclass(frozen=True)
@@ -1299,7 +1211,7 @@ def load_links(path: Path) -> list[LinkSpec]:
     """Parse ``links.toml`` into an ordered list of link specs.
 
     Unknown keys and bad values are rejected loudly rather than ignored — a
-    typo'd gate (``harnes = "claude"``) would otherwise silently widen a
+    typo'd gate (``platfrom = "mac"``) would otherwise silently widen a
     link to every run.
 
     Args:
@@ -1330,9 +1242,6 @@ def load_links(path: Path) -> list[LinkSpec]:
         for required in ("src", "dest"):
             if not isinstance(row.get(required), str) or not row[required]:
                 raise ValueError(f"{path}: entry {index} is missing '{required}'")
-        harness = row.get("harness")
-        if harness is not None and harness not in VALID_HARNESSES:
-            raise ValueError(f"{path}: entry {index} has unknown harness {harness!r}")
         os_gate = row.get("platform")
         if os_gate is not None and os_gate not in ("mac", "linux"):
             raise ValueError(f"{path}: entry {index} has unknown platform {os_gate!r}")
@@ -1351,7 +1260,6 @@ def load_links(path: Path) -> list[LinkSpec]:
             LinkSpec(
                 src=row["src"],
                 dest=row["dest"],
-                harness=harness,
                 platform=os_gate,
                 wsl=wsl,
                 profile_exclude=tuple(excluded),
@@ -1411,8 +1319,6 @@ def load_managed_dirs(path: Path) -> list[ManagedDirSpec]:
 
 def link_applies(spec: LinkSpec, ctx: Context) -> bool:
     """Return whether ``spec`` should be linked for this run's machine/options."""
-    if spec.harness is not None and not ctx.has_harness(spec.harness):
-        return False
     if spec.platform == "mac" and not ctx.is_mac:
         return False
     if spec.platform == "linux" and not ctx.is_linux:
@@ -1479,10 +1385,10 @@ def gather_links(
     """Expand every ``links.toml`` row into concrete triples, once per run.
 
     Computed for every spec regardless of whether it applies to this run's
-    machine/harness selection — the fourth element flags that separately.
+    machine/profile selection — the fourth element flags that separately.
     Creation and collision-detection only look at the applicable triples;
     orphan-detection's "still expected" set spans every triple regardless,
-    so a harness/platform-gated row is never misreported as removed. This
+    so a platform/profile-gated row is never misreported as removed. This
     single pass feeds all three, rather than each recomputing its own
     expansion independently.
     """
@@ -1756,9 +1662,8 @@ def seed_vscode_settings(ctx: Context) -> list[tuple[str, tuple[str, str]]]:
 
     These can't be symlinked (see ``install_symlinks``'s docstring): a
     WSL-side symlink onto a DrvFs path is unreadable by native Windows
-    processes, so they're copy-once seeds like Claude Code's settings.json
-    and opencode's opencode.jsonc, just forced by an OS limitation instead
-    of a live-rewrite one.
+    processes, so they're copy-once seeds (see :func:`seed_file`), forced by
+    an OS limitation rather than by the tool rewriting them live.
 
     Returns:
         ``[(display path, (seed filename, drift description)), ...]``, one
@@ -1816,8 +1721,7 @@ def seed_file(
 ) -> str:
     """Copy ``seed`` to ``dest`` once, or report drift if it's already there.
 
-    These files (Claude Code's settings.json, opencode's opencode.jsonc,
-    Pi's settings.json) are copied rather than symlinked because each tool
+    Seeded files are copied rather than symlinked when the tool
     rewrites its own copy in place live (permissions approved, settings
     edited, etc.), which would replace a symlink with a plain file and
     silently detach it from the repo. So the repo copy is a *seed*: written
@@ -2174,51 +2078,6 @@ def enable_managed_services(ctx: Context) -> None:
         _enable_service(ctx, service)
 
 
-GLOBAL_GIT_HOOKS_PATH_KEY = "core.hooksPath"
-
-
-def _global_git_hooks_path() -> str | None:
-    """Read the current global ``core.hooksPath``, or None if unset."""
-    result = run_command(
-        ["git", "config", "--global", "--get", GLOBAL_GIT_HOOKS_PATH_KEY], capture=True
-    )
-    value = result.stdout.strip() if result.ok else ""
-    return value or None
-
-
-def _managed_git_hooks_path(ctx: Context) -> str:
-    """The value :func:`install_global_git_hooks_path` sets/expects."""
-    return str(ctx.dotfiles / "githooks-global")
-
-
-def install_global_git_hooks_path(ctx: Context) -> None:
-    """Point global ``core.hooksPath`` at ``githooks-global/``, so every repo
-    without its own local override picks up the no-commit-on-main hook.
-
-    Skipped entirely on a work-profile machine (spec constraint: this must
-    not apply to every repo on a work machine). This dotfiles checkout's own
-    local ``githooks/pre-commit`` hook is unaffected either way -- git's
-    config precedence lets a repo-local ``core.hooksPath`` override the
-    global value, so the local hook (which gets the same branch check added
-    directly) keeps running regardless of whether this global install ran.
-    """
-    if ctx.opts.profile == "work":
-        return
-    target = _managed_git_hooks_path(ctx)
-    if ctx.opts.dry_run:
-        _preview(
-            f"would set global git core.hooksPath to {target}", quiet=ctx.opts.quiet
-        )
-        return
-    if _global_git_hooks_path() == target:
-        return  # already set -- idempotent
-    _header("==> Setting global git core.hooksPath...", quiet=ctx.opts.quiet)
-    if not run_command(
-        ["git", "config", "--global", GLOBAL_GIT_HOOKS_PATH_KEY, target]
-    ).ok:
-        ctx.reporter.skip("global git core.hooksPath", "git config --global failed")
-
-
 def _current_user() -> str:
     """Return the invoking user's name, for loginctl."""
     return os.environ.get("USER") or os.environ.get("LOGNAME") or ""
@@ -2519,7 +2378,7 @@ def print_summary(
     if ctx.opts.profile == "work":
         print("  - ~/.secrets is sourced if present — for work-issued tokens only;")
         print("    do NOT put a personal ANTHROPIC_API_KEY on this machine")
-    elif ctx.has_harness("claude"):
+    else:
         print(
             "  - Run 'claude login' if you haven't, so watchcommit can "
             "generate commit messages"
@@ -2593,8 +2452,7 @@ def _same_path(left: Path, right: Path) -> bool:
 def _implied_repo_root(target: Path, relative_src: str) -> Path | None:
     """Return the repo root ``target`` implies, if it ends with ``relative_src``.
 
-    ``/home/u/dotfiles-wt/claude/global-instructions.md`` with a
-    ``claude/global-instructions.md`` entry implies ``/home/u/dotfiles-wt``.
+    ``/home/u/dotfiles-wt/zsh/.zshrc`` with a ``zsh/.zshrc`` entry implies ``/home/u/dotfiles-wt``.
     None if the tail doesn't match, which means the link points at
     something unrelated rather than at the same file in a different
     checkout.
@@ -2636,9 +2494,7 @@ def _check_applicable_links(
 
     Entries whose destination does not exist at all are silently fine by
     default: that is simply a link this machine has not installed (yet), not
-    a defect. That is also what makes the widened-harness default safe — an
-    entry for a harness that was never provisioned has no destination to
-    report on. Passing ``report_uninstalled`` additionally flags a missing
+    a defect. Passing ``report_uninstalled`` additionally flags a missing
     destination whose source exists but that the links record has never
     recorded — genuinely never installed, as distinct from a link
     that was installed and later removed by hand, which
@@ -2732,10 +2588,10 @@ def _find_orphaned_links(
 
     Compared against *every* triple's destination rather than only the
     applicable ones: a triple that is merely gated off on this machine (a
-    mac-only link seen from Linux, a harness not selected this run) has not
+    mac-only link seen from Linux, a profile-excluded row) has not
     been removed from links.toml, so its recorded destination is not an
     orphan — reporting it as one would be a false positive on every
-    cross-platform machine, or on a run scoped to a different harness.
+    cross-platform machine, or across profiles.
 
     A destination whose *live* target no longer matches what this repo's
     record says this installer created is not orphaned — it's claimed. Some other
@@ -2744,7 +2600,7 @@ def _find_orphaned_links(
     delete that tool's live symlink, not ours. 2026-09-07: dotfiles'
     orphan-cleanup deleted three ~/.claude/scripts/*.py symlinks
     agent-toolkit's installer had just created moments earlier in the same
-    install-with-agent-toolkit.sh run, because this check didn't exist.
+    combined install run, because this check didn't exist.
     """
     known = {dest for _src, dest, _rel, _applicable in links}
     known.update(ctx.home / ".local" / "bin" / name for name in INSTALLER_MANAGED_SHIMS)
@@ -2787,10 +2643,10 @@ def _dir_applies(
 ) -> bool:
     """Return whether a declared directory is in scope for this run.
 
-    A declared directory inherits its harness, platform, WSL, and profile
+    A declared directory inherits its platform, WSL, and profile
     scoping from the ``[[link]]`` rows whose destinations fall inside it,
     rather than carrying gating fields of its own. Reusing
-    :func:`link_applies` picks up all four for free. A directory no row targets
+    :func:`link_applies` picks up all three for free. A directory no row targets
     is audited unconditionally, since there is no evidence to gate on.
     """
     directory = expand_dest(dir_spec.dest, ctx.home)
@@ -2885,8 +2741,13 @@ def _cleanup_orphaned_links(
     ``--check-links``. Removing an orphaned symlink only deletes the
     pointer, never real content, so this is safe to do without asking.
     """
-    orphans = _find_orphaned_links(ctx, links)
-    if not orphans:
+    found = _find_orphaned_links(ctx, links)
+    # A real file where a recorded link was is content someone put there on
+    # purpose (a link turned into a local copy before its row was retired).
+    # It is no longer ours: forget it, never delete it.
+    replaced = {dest for dest in found if not _is_symlink(dest)}
+    orphans = [dest for dest in found if dest not in replaced]
+    if not found:
         return
 
     if ctx.opts.dry_run:
@@ -2897,6 +2758,7 @@ def _cleanup_orphaned_links(
             )
         return
 
+    ctx.links_record.forget(replaced)
     removed: list[Path] = []
     for dest in orphans:
         try:
@@ -2933,22 +2795,11 @@ def do_check_links(ctx: Context) -> int:
     ``unmanaged`` additionally audits every directory ``links.toml`` declares
     exclusive through a ``[[managed_dir]]`` row, reporting any file there that
     no link produces. Those rows carry no gating fields of their own: each
-    directory inherits its scope from the ``[[link]]`` rows inside it, so
-    widening ``--harness`` only ever brings more directories into scope and
-    never reclassifies a file within one. The older justification for that not
-    producing false positives — that every bucket requires a destination
-    already on disk — stopped being true when this bucket arrived, since it
-    reads directory contents instead.
+    directory inherits its scope from the ``[[link]]`` rows inside it.
 
     Returns:
         Exit status — 0 if every bucket is empty, 1 if anything was found.
     """
-    # With no --harness, audit every harness's entries. Widening cannot
-    # invent findings: each bucket below requires a destination that already
-    # exists on disk, which an unprovisioned harness's entry never has.
-    if not ctx.opts.harnesses:
-        ctx = replace(ctx, opts=replace(ctx.opts, harnesses=VALID_HARNESSES))
-
     specs = load_links(ctx.dotfiles / "links.toml")
     managed_dirs = load_managed_dirs(ctx.dotfiles / "links.toml")
     links = gather_links(ctx, specs)
@@ -3053,7 +2904,6 @@ def run_install(ctx: Context, specs: Sequence[LinkSpec]) -> int:
         set_caps_lock_to_escape(ctx)
         load_watchcommit_agent(ctx)
     enable_managed_services(ctx)
-    install_global_git_hooks_path(ctx)
 
     install_vim_plug(ctx)
     bootstrap_neovim(ctx)

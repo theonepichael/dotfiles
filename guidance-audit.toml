@@ -5,5 +5,5 @@
 # schema is guidance_audit.py's DocSetConfig. Only the required keys are set; every optional key keeps
 # its DocSetConfig default.
 fixed_docs = ["README.md", "STYLE.md", "CHANGELOG.md"]
-script_dirs = ["claude/scripts", "scripts"]
+script_dirs = ["scripts"]
 cross_repo_scripts = true
