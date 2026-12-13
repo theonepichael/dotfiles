@@ -25,12 +25,10 @@ Slugs here start with a prefix naming the repo the work targets:
 | `meta-` | dotfiles, and any item touching two repos at once |
 | `work-` | day-job work |
 
-The prefix decides nothing. Whether a worker may take an item comes from its
-`related_files` (agent-toolkit's `docs/backlog-items.md`): dotfiles is listed
-in `worker_unsafe_repos` in `~/.agent-toolkit/data/backlog/config.json`, and
-items touching two repos are refused automatically. An item that must not go
-to a worker for any other reason (a manual rollout on another machine, say)
-needs `no_worker: true` with a reason; its prefix will not stop a worker.
+The prefix decides nothing; the shared Backlog rules say what does. On this
+setup dotfiles is listed in `worker_unsafe_repos`, so its items never reach a
+worker. An item that must not go to one for another reason (a manual rollout
+on another machine, say) needs `no_worker: true` with a reason.
 
 `work-` is also what `/standup`'s `work_backlog_prefixes` config filters
 on; keep the two in sync if that prefix ever changes.
