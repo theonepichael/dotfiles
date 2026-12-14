@@ -66,8 +66,16 @@ refused (a repo's other pre-commit checks failed, say), or the claude CLI
 can't produce a message (quota, outage), the cycle falls back to a
 clearly-marked generic checkpoint message if needed and backs off
 exponentially (up to MAX_BACKOFF_SECONDS) instead of retrying subprocess
-churn every tick."""
+churn every tick.
 
+Self-update: the daemon pulls its own repo, so a pull can change this very
+script. After every cycle it compares the script's bytes with those it started
+from and, when they differ and the new source compiles, re-executes itself
+with the same arguments. Without this a long-running daemon kept its startup
+code indefinitely — including bugs whose fixes it had already pulled. An
+update that doesn't compile is logged once and the running code carries on."""
+
+import hashlib
 import json
 import os
 import subprocess
@@ -82,6 +90,9 @@ from typing import NamedTuple
 POLL_INTERVAL = 90
 MODEL = "haiku"
 DEFAULT_REPO = Path(__file__).resolve().parents[1]
+# Resolved so the ~/.local/bin/watchcommit symlink is followed to the file a
+# pull actually rewrites.
+SCRIPT_PATH = Path(__file__).resolve()
 
 STATE_DIR = (
     Path(os.environ.get("XDG_STATE_HOME", str(Path.home() / ".local" / "state")))
@@ -587,6 +598,39 @@ def tick(repo: Path) -> bool:
     return True
 
 
+def script_fingerprint(path: Path) -> str | None:
+    """sha256 of the script's bytes, or None when it can't be read (mid-pull
+    rename, say) — an unreadable script is never a reason to re-exec."""
+    try:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError:
+        return None
+
+
+def reexec_if_updated(started: str | None, refused: str | None) -> str | None:
+    """Re-execute SCRIPT_PATH when it no longer matches the `started`
+    fingerprint. Returns the fingerprint of an update refused for not
+    compiling, so the caller can pass it back and the refusal is logged once
+    rather than every tick; a successful re-exec never returns."""
+    current = script_fingerprint(SCRIPT_PATH)
+    if current is None or current in (started, refused):
+        return refused
+    try:
+        compile(SCRIPT_PATH.read_bytes(), str(SCRIPT_PATH), "exec")
+    except (SyntaxError, ValueError, OSError) as exc:
+        print(
+            f"[watchcommit] updated {SCRIPT_PATH} does not compile ({exc}) — "
+            "keeping the running code",
+            file=sys.stderr,
+        )
+        return current
+    print(f"[watchcommit] {SCRIPT_PATH} changed — re-executing")
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os.execv(sys.executable, [sys.executable, str(SCRIPT_PATH), *sys.argv[1:]])
+    return refused  # only reached when execv is stubbed out
+
+
 def main() -> None:
     repo = (
         Path(sys.argv[1]).expanduser().resolve() if len(sys.argv) > 1 else DEFAULT_REPO
@@ -604,6 +648,8 @@ def main() -> None:
 
     print(f"[watchcommit] watching {repo} every {POLL_INTERVAL}s  (Ctrl-C to stop)")
 
+    started = script_fingerprint(SCRIPT_PATH)
+    refused: str | None = None
     consecutive_failures = 0
     while True:
         try:
@@ -614,6 +660,8 @@ def main() -> None:
         except Exception as exc:
             print(f"[watchcommit] error: {exc}", file=sys.stderr)
             cycle_ok = False
+
+        refused = reexec_if_updated(started, refused)
 
         if cycle_ok:
             # Success (or a skip: paused, agent-active, clean tree) — reset

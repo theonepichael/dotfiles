@@ -728,5 +728,65 @@ class TickTestCase(unittest.TestCase):
                 self.assertNotIn("hook", self.calls)
 
 
+class _StopLoop(Exception):
+    """Raised from a patched sleep/execv to end main()'s infinite loop."""
+
+
+class SelfUpdateTestCase(unittest.TestCase):
+    """main() re-executes itself once its own script changes on disk, so a
+    pull that updates watchcommit takes effect without a manual restart. A
+    long-running daemon used to keep its startup code for months — on one
+    machine it kept a commit-blocking bug fixed upstream, never committed,
+    and so never reached the pull that would have delivered the fix."""
+
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="wc-self-"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.script = self.tmp / "watchcommit.py"
+        self.script.write_text("VERSION = 1\n")
+        self.repo = self.tmp / "repo"
+        (self.repo / ".git").mkdir(parents=True)
+        self.execv_calls: list[tuple[str, list[str]]] = []
+
+        self.enterContext(patch.object(watchcommit, "SCRIPT_PATH", self.script))
+        self.enterContext(patch.dict(os.environ))
+        self.enterContext(patch.object(sys, "argv", ["watchcommit", str(self.repo)]))
+        self.enterContext(patch("sys.stdout", io.StringIO()))
+        self.stderr = self.enterContext(patch("sys.stderr", io.StringIO()))
+        self.enterContext(patch.object(watchcommit.os, "execv", self._execv))
+        self.enterContext(
+            patch.object(watchcommit.time, "sleep", side_effect=_StopLoop)
+        )
+
+    def _execv(self, path: str, argv: list[str]) -> None:
+        self.execv_calls.append((path, argv))
+        raise _StopLoop
+
+    def _run_main_with_tick(self, new_source: str | None) -> None:
+        def tick(repo: Path) -> bool:
+            if new_source is not None:
+                self.script.write_text(new_source)
+            return True
+
+        with patch.object(watchcommit, "tick", tick), self.assertRaises(_StopLoop):
+            watchcommit.main()
+
+    def test_changed_script_reexecs_with_same_argv(self) -> None:
+        self._run_main_with_tick("VERSION = 2\n")
+        self.assertEqual(
+            self.execv_calls,
+            [(sys.executable, [sys.executable, str(self.script), str(self.repo)])],
+        )
+
+    def test_unchanged_script_keeps_running(self) -> None:
+        self._run_main_with_tick(None)
+        self.assertEqual(self.execv_calls, [])
+
+    def test_uncompilable_update_is_refused_and_logged(self) -> None:
+        self._run_main_with_tick("def broken(:\n")
+        self.assertEqual(self.execv_calls, [])
+        self.assertIn("does not compile", self.stderr.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()
