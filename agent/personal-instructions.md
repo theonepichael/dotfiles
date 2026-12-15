@@ -42,6 +42,15 @@ also needs that install run to take effect. dotfiles' `./install.sh` touches
 no harness file. On a new machine run it first, since agent-toolkit composes
 the overlay only once dotfiles has linked it; after that, either order works.
 
+### Handoffs for a fresh session
+
+When I ask for a handoff so I can clear or resume in a new session, end it
+with a **Resume prompt** I can paste directly into that session. In two to
+four sentences, name the next action, the scope or constraint that makes it
+difficult, the paths to the handoff and the current plan if one exists, and
+where to stop. Make the next action clear before the agent opens either file.
+Preserve the workflow's existing resume command when one is required.
+
 ### Git: personal-project bundling preference
 
 For the user's own personal projects only (this dotfiles repo, personal
