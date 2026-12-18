@@ -12,6 +12,13 @@ Gmail/Calendar/Drive MCP servers are deliberately not configured under
 Copilot CLI on this machine, per the `--work` profile's
 no-personal-data-on-work-hardware rule — intentional, not a gap.
 
+### Work machine: Copilot only
+
+The work machine runs Copilot CLI as its only harness, for both sessions and
+foreman workers. When advising for that machine, never propose another harness
+(pi, opencode, agy, codex) or a non-Copilot model (DeepSeek, Hunyuan,
+opencode-go models): plan within Copilot or say it can't be done there.
+
 ### Backlog: slug prefixes (naming habit only)
 
 Slugs here start with a prefix naming the repo the work targets:
